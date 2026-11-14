@@ -1,25 +1,27 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { WalletPage } from "@/components/WalletPage";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useServerFn } from "@tanstack/react-start";
 import { supabase } from "@/integrations/supabase/client";
 import { toast } from "sonner";
 import { Check, Copy, ShieldCheck, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { CURRENCY, fmt, profileQuery } from "@/lib/betting";
 import { DEPOSIT_MIN_GHS as MIN, DEPOSIT_MAX_GHS as MAX } from "@/lib/deposit-policy";
 import { cn } from "@/lib/utils";
+import { checkPaytellerPayment, createPaytellerPayment, getPaytellerReadiness } from "@/lib/payteller-payments.functions";
 
-// Manual deposit only (Prince, 2026-11-13: automatic PayPulse gateway
-// off, manual back). The recipient matches the operator_settings rows
-// in the database; change both together.
-//
-// Manual deposit recipient (Prince, 2026-11-12): Telecel Cash to
-// HARUNA IBRAHIM. Instant MoMo on PayPulse was live 2026-11-13 and
-// was switched off the same day — its code (paypulse-payments lib,
-// engine deposit-momo, PayPulse settings tab) stays in place, unused,
-// so it can come back later without a rebuild.
+// Two ways to deposit (Prince, 2026-11-14): Instant MoMo on Payteller
+// (new gateway — player approves on their phone, wallet credits
+// automatically once Payteller confirms it) and Manual transfer to
+// Telecel Cash 0504936181 / HARUNA IBRAHIM, approved by the super
+// admin. Instant MoMo on PayPulse was live 2026-11-13 and was switched
+// off the same day — its code (paypulse-payments lib, engine
+// deposit-momo, PayPulse settings tab) stays in place, unused, so it
+// can come back later without a rebuild.
 const RECIPIENT = { network: "Telecel Cash", number: "0504936181", name: "HARUNA IBRAHIM" };
 const DISPLAY_NUMBER = "0504 936 181";
 
@@ -124,8 +126,107 @@ function Deposit() {
     void qc.invalidateQueries({ queryKey: ["profile"] });
   }
 
-  return <WalletPage title="Deposit" helpText="Send Telecel Cash manually and submit your transaction ID. The super admin checks manual payments before crediting.">
+  // ---- Instant MoMo (Payteller) ----
+  const [tab, setTab] = useState<"manual" | "instant">("manual");
+  const [instantAmount, setInstantAmount] = useState("");
+  const [instantNetwork, setInstantNetwork] = useState<"mtn" | "telecel" | "airteltigo">("mtn");
+  const [instantBusy, setInstantBusy] = useState(false);
+  const [returnCheck, setReturnCheck] = useState<string | null>(null);
+  const returnHandled = useRef(false);
+  const checkPayteller = useServerFn(checkPaytellerPayment);
+  const createPayteller = useServerFn(createPaytellerPayment);
+  const getReadiness = useServerFn(getPaytellerReadiness);
+  const { data: payteller } = useQuery({ queryKey: ["payment-readiness", "payteller"], queryFn: () => getReadiness(), staleTime: 60000, retry: false, refetchOnWindowFocus: false });
+
+  const instantValue = Number(instantAmount);
+  const instantValid = /^\d+(\.\d{1,2})?$/.test(instantAmount) && instantValue >= MIN && instantValue <= MAX;
+  const instantFee = instantValid ? Math.round(instantValue * 100 * 0.02) / 100 : 0;
+
+  // Returning from Payteller checkout: poll the payment until it is
+  // credited or fails. The redirect itself proves nothing — only the
+  // webhook / status re-check credits the wallet.
+  useEffect(() => {
+    if (returnHandled.current) return;
+    returnHandled.current = true;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("payteller") !== "return") return;
+    const ref = params.get("ref") || "";
+    let stored: { reference?: string; id?: string } = {};
+    try { stored = JSON.parse(sessionStorage.getItem("payteller-pending") || "{}"); } catch { stored = {}; }
+    if (!stored.id) {
+      if (ref) setReturnCheck("Payment sent — check your balance in a moment, it credits once Payteller confirms it.");
+      return;
+    }
+    setTab("instant");
+    setReturnCheck("Checking your payment…");
+    let tries = 0;
+    const timer = window.setInterval(() => {
+      tries += 1;
+      void checkPayteller({ data: { id: stored.id as string } }).then((r) => {
+        if (r.credited) {
+          window.clearInterval(timer);
+          sessionStorage.removeItem("payteller-pending");
+          setReturnCheck(null);
+          toast.success("Deposit confirmed — your wallet is credited");
+          void qc.invalidateQueries({ queryKey: ["transactions", "my-deposits"] });
+          void qc.invalidateQueries({ queryKey: ["profile"] });
+        } else if (r.status === "failed") {
+          window.clearInterval(timer);
+          sessionStorage.removeItem("payteller-pending");
+          setReturnCheck("That payment did not go through — no money was credited. If you were charged, contact support.");
+        }
+      }).catch(() => { /* keep polling until the tries run out */ });
+      if (tries >= 24) {
+        window.clearInterval(timer);
+        setReturnCheck("Still confirming — if your balance has not updated in a few minutes, check My deposits below.");
+      }
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [checkPayteller, qc]);
+
+  async function submitInstant() {
+    if (!instantValid) { toast.error(`Enter an amount between ${MIN} and ${fmt(MAX)}, with at most two decimal places`); return; }
+    setInstantBusy(true);
+    try {
+      const r = await createPayteller({ data: { amountMinor: Math.round(instantValue * 100), network: instantNetwork } });
+      if (!r.checkoutUrl) { toast.error(r.reason || "The payment could not be started."); return; }
+      try { sessionStorage.setItem("payteller-pending", JSON.stringify({ reference: r.reference, id: r.id })); } catch { /* private mode: the webhook still credits the wallet */ }
+      window.location.href = r.checkoutUrl;
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "The payment could not be started.");
+    } finally {
+      setInstantBusy(false);
+    }
+  }
+
+  return <WalletPage title="Deposit" helpText="Pay instantly with MoMo or send Telecel Cash manually — instant payments credit automatically once confirmed.">
     <div className="space-y-4 px-3 pb-8">
+      <Tabs value={tab} onValueChange={(v) => setTab(v as "manual" | "instant")}>
+        <TabsList className="grid w-full grid-cols-2">
+          <TabsTrigger value="instant">Instant MoMo</TabsTrigger>
+          <TabsTrigger value="manual">Manual transfer</TabsTrigger>
+        </TabsList>
+        <TabsContent value="instant">
+          <div className="space-y-4">
+            <div className="border-b border-border bg-paper py-4"><div className="flex items-center justify-between gap-2"><h2 className="text-xl font-bold">Instant MoMo</h2><span className="text-xs font-semibold text-paper-muted">Payteller</span></div><p className="mt-1 text-xs text-paper-muted">Pay with MTN, Telecel or AirtelTigo and your wallet is credited automatically once confirmed.</p></div>
+            {returnCheck ? <p role="status" className="bg-paper p-3 text-xs leading-5 text-paper-muted">{returnCheck}</p> : null}
+            {payteller && !payteller.ready ? (
+              <p role="status" className="bg-paper p-3 text-xs leading-5 text-paper-muted">Instant deposits are off right now — {payteller.reason || "the gateway is not configured yet."} Manual transfer below still works.</p>
+            ) : (
+              <form className="space-y-3" onSubmit={(event) => { event.preventDefault(); void submitInstant(); }}>
+                <div className="relative"><Input inputMode="decimal" placeholder={`Amount(${CURRENCY})`} value={instantAmount} onChange={(e) => setInstantAmount(e.target.value.replace(/[^\d.]/g, ""))} className="h-12 rounded-none bg-transparent pr-20" aria-label="Amount" /><span className="pointer-events-none absolute right-3 top-4 text-xs text-paper-muted">min. {fmt(MIN)}</span></div>
+                <div className="grid grid-cols-3 gap-2" role="group" aria-label="Network">
+                  {(["mtn", "telecel", "airteltigo"] as const).map((n) => (
+                    <Button key={n} type="button" variant={instantNetwork === n ? "default" : "outline"} className="h-12 rounded-none" onClick={() => setInstantNetwork(n)}>{n === "mtn" ? "MTN" : n === "telecel" ? "Telecel" : "AT Money"}</Button>
+                  ))}
+                </div>
+                {instantValid ? <p className="text-xs text-paper-muted">You approve {CURRENCY} {fmt(instantValue + instantFee)} on your phone ({CURRENCY} {fmt(instantValue)} + {CURRENCY} {fmt(instantFee)} fee). Your wallet is credited {CURRENCY} {fmt(instantValue)}.</p> : null}
+                <Button type="submit" className="h-12 w-full rounded-none" disabled={instantBusy || !instantValid || !payteller?.ready}>{instantBusy ? "Starting payment…" : "Pay with MoMo"}</Button>
+              </form>
+            )}
+          </div>
+        </TabsContent>
+        <TabsContent value="manual">
       <div className="space-y-4">
         <div className="border-b border-border bg-paper py-4"><div className="flex items-center justify-between gap-2"><h2 className="text-xl font-bold">Manual transfer</h2><span className="text-xs font-semibold text-paper-muted">Telecel Cash</span></div><p className="mt-1 text-xs text-paper-muted">Send with Telecel Cash, then submit your details below for approval.</p></div>
 
@@ -166,6 +267,8 @@ function Deposit() {
           <Button type="submit" className="h-12 w-full rounded-none" disabled={busy || !valid}>{busy ? "Submitting…" : "Submit deposit for approval"}</Button>
         </form>
       </div>
+        </TabsContent>
+      </Tabs>
 
       <p className="text-right text-[11px] text-paper-muted">Balance ({CURRENCY}) {profile ? fmt(profile.balance) : "—"}</p>
 

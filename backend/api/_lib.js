@@ -475,6 +475,65 @@ async function paypulseFetch(path, { method = 'GET', body } = {}) {
   return { status: res.status, data, raw: rawText.slice(0, 2000), challenged, solved };
 }
 
+// ---- Payteller (hosted-checkout MoMo deposits, Prince 2026-11-14) -----
+// Docs: https://paytelller.com/docs.html (full text in the 2026-11-14 log)
+// Flow: POST /api/v1/payments with amount (decimal string) + reference
+// + customer_email -> 201 with checkout_url -> the player picks a
+// network at checkout, enters their MoMo number and approves the total
+// (principal + 2% customer-paid Theteller fee) on their phone ->
+// Payteller POSTs payment.successful to our webhook with a timestamped
+// HMAC-SHA256 signature (X-Payteller-Signature: t=...,v1=...). Unlike
+// PayPulse, Payteller documents a verify endpoint, so settlement
+// re-verifies with GET /api/v1/payments/verify/{id} before crediting:
+// only `success` authorizes fulfillment. Keys live ONLY in server env
+// (PAYTELLER_API_KEY, PAYTELLER_MERCHANT_ID, PAYTELLER_USERNAME,
+// PAYTELLER_WEBHOOK_SECRET); the secret is never sent to the browser
+// and never logged. Without the keys, deposit endpoints answer 503
+// provider_not_configured. GHS only; MTN has completed a live Payteller
+// acceptance payment, Telecel/AirtelTigo have not (docs, 2026-11-14).
+// Default platform charge is 10% of principal (merchant receives 90%)
+// — the wallet still credits the FULL principal the player paid; the
+// charge is Prince's cost, not the player's.
+function paytellerConfig() {
+  return {
+    apiBase: (process.env.PAYTELLER_API_BASE || 'https://paytelller.com/api/v1').replace(/\/$/, ''),
+    apiKey: process.env.PAYTELLER_API_KEY || '',
+    merchantId: process.env.PAYTELLER_MERCHANT_ID || '',
+    username: process.env.PAYTELLER_USERNAME || '',
+    webhookSecret: process.env.PAYTELLER_WEBHOOK_SECRET || ''
+  };
+}
+
+// One JSON call to the Payteller API. Returns { status, data } and never
+// throws on an HTTP error status (callers branch on it); it throws only
+// when the network itself failed, which callers must treat as "unknown".
+async function paytellerFetch(path, { method = 'GET', body } = {}) {
+  const { apiBase, apiKey, merchantId, username } = paytellerConfig();
+  const payload = body ? JSON.stringify(body) : undefined;
+  const headers = {
+    Authorization: `Bearer ${apiKey}`,
+    'X-Payteller-Merchant-ID': merchantId,
+    'X-Payteller-Username': username,
+    'Content-Type': 'application/json'
+  };
+  const res = await fetch(apiBase + path, { method, headers, body: payload });
+  const rawText = await res.text().catch(() => '');
+  let data = {};
+  try { data = JSON.parse(rawText); } catch { data = {}; }
+  return { status: res.status, data, raw: rawText.slice(0, 2000) };
+}
+
+// Verify one Payteller payment by its Payteller id (the `id` returned
+// at creation, stored as the attempt's intent_id). Returns the parsed
+// verify payload, or null when the call itself failed.
+async function paytellerVerify(intentId) {
+  try {
+    const got = await paytellerFetch('/payments/verify/' + encodeURIComponent(String(intentId || '')));
+    if (got.status !== 200 || !got.data || typeof got.data !== 'object') return null;
+    return got.data;
+  } catch (e) { return null; }
+}
+
 // One JSON call to the ShinobiPay API. Returns { status, data } and never
 // throws on an HTTP error status (callers branch on it); it throws only
 // when the network itself failed, which callers must treat as "unknown".
@@ -1257,6 +1316,64 @@ async function settlePayPulseAttempt(attempt, paidAmount) {
   return 'already';
 }
 
+// Settle one Payteller checkout deposit (Prince, 2026-11-14). The
+// webhook has already verified the HMAC signature; this ALSO re-verifies
+// with Payteller's verify endpoint before crediting (docs: only
+// `success` authorizes fulfillment). The checks: verify status is
+// `success` (or `successful`, the reference-endpoint wording), amount
+// equals the attempt amount to the pesewa, currency is GHS, and the
+// reference matches. The wallet is credited the FULL principal the
+// player paid — never merchant_net (90% after Payteller's default 10%
+// charge); the charge is Prince's cost. Exactly-once via the same
+// single-statement flip + ledger row + balance move as
+// settlePayPulseAttempt.
+// `attempt` needs id, user_id, reference, intent_id (the Payteller
+// payment id), amount_ghs, amount_minor, network, status.
+// Returns 'credited' | 'already' | 'unverified' | 'not_succeeded'.
+async function settlePaytellerAttempt(attempt) {
+  if (attempt.status === 'succeeded') return 'already';
+  if (!attempt.intent_id) return 'not_succeeded';
+  const v = await paytellerVerify(attempt.intent_id);
+  const verified = !!v
+    && (v.status === 'success' || v.status === 'successful')
+    && Number(v.amount) === Number(attempt.amount_ghs)
+    && String(v.currency || 'GHS') === 'GHS'
+    && String(v.reference || '') === String(attempt.reference);
+  if (!verified) {
+    try {
+      await sql(
+        `update payment_attempts set fail_reason = $2 where id = $1 and status <> 'succeeded'`,
+        [attempt.id, `verify_mismatch status=${v ? v.status : 'no-verify'} amount=${v ? v.amount : ''} ref=${v ? v.reference : ''} amount_ghs=${attempt.amount_ghs}`]
+      );
+    } catch (e) { /* diagnostics only */ }
+    return 'unverified';
+  }
+  const out = await sql(
+    `with a as (
+       update payment_attempts set status = 'succeeded', settled_at = now()
+       where id = $1 and status <> 'succeeded'
+       returning user_id, amount_ghs, network, intent_id
+     ),
+     ins as (
+       insert into wallet_transactions (user_id, kind, method, amount_ghs, status, external_ref, note)
+       select user_id, 'deposit', (case when network is null or network = '' then '' else network || ' ' end) || 'MoMo (Payteller)', amount_ghs, 'completed', intent_id, 'Payteller checkout deposit'
+       from a returning id
+     ),
+     cred as (
+       update users set balance_ghs = balance_ghs + (select amount_ghs from a)
+       where id = (select user_id from a) returning id
+     )
+     select (select count(*) from a) as settled, (select id from ins) as txn_id`,
+    [attempt.id]
+  );
+  if (Number(out[0].settled) === 1 && out[0].txn_id) {
+    await ensureAdminTables();
+    await applyDepositRewards(attempt.user_id, out[0].txn_id, Number(attempt.amount_ghs));
+    return 'credited';
+  }
+  return 'already';
+}
+
 // Flutterwave twin of settleAttempt: re-verify the transaction with
 // Flutterwave and credit exactly once, for exactly the attempt amount,
 // only when the verify says successful AND the amount, currency and
@@ -1757,4 +1874,4 @@ async function ensureBookingCode(userId, selections) {
   return null;
 }
 
-module.exports = { sql, msql, matchesById, hashPassword, verifyPassword, verifyToken, issueToken, readBody, send, requireAuth, requireAdmin, requireSuperAdmin, guard, publicUser, betCode, MARKETS, keyFor, pickWon, afPickWon, shinobiConfig, shinobiFetch, paypulseConfig, paypulseFetch, settlePayPulseAttempt, mapIntentStatus, detectNetwork, ensurePaymentTables, ensureAdminTables, getSettings, applyDepositRewards, settleAttempt, settleFlwAttempt, currencyOfPhone, moneyRules, depositFloorFor, flwConfig, flwFetch, settleMatch, maybeAutoSettle, isCustomMatch, customMatchState, expandOdds, fillOdds, inviteCode, ensureInviteCode, WIN_BONUS, winBonusPct, combinations, ensureBetColumns, ensureMatchColumns, ensureSupportColumns, cleanGoalSchedule, cleanCrestUrl, fullBookFromOdds, cashoutQuoteFor, ensureBookingCode, genBookingCode, livePriceFor, currentPickOdds, convertAmount, firstDepositBonus, splitCommission };
+module.exports = { sql, msql, matchesById, hashPassword, verifyPassword, verifyToken, issueToken, readBody, send, requireAuth, requireAdmin, requireSuperAdmin, guard, publicUser, betCode, MARKETS, keyFor, pickWon, afPickWon, shinobiConfig, shinobiFetch, paypulseConfig, paypulseFetch, settlePayPulseAttempt, paytellerConfig, paytellerFetch, paytellerVerify, settlePaytellerAttempt, mapIntentStatus, detectNetwork, ensurePaymentTables, ensureAdminTables, getSettings, applyDepositRewards, settleAttempt, settleFlwAttempt, currencyOfPhone, moneyRules, depositFloorFor, flwConfig, flwFetch, settleMatch, maybeAutoSettle, isCustomMatch, customMatchState, expandOdds, fillOdds, inviteCode, ensureInviteCode, WIN_BONUS, winBonusPct, combinations, ensureBetColumns, ensureMatchColumns, ensureSupportColumns, cleanGoalSchedule, cleanCrestUrl, fullBookFromOdds, cashoutQuoteFor, ensureBookingCode, genBookingCode, livePriceFor, currentPickOdds, convertAmount, firstDepositBonus, splitCommission };

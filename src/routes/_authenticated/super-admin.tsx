@@ -6,6 +6,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
 import { PayPulseSettings } from "@/components/PayPulseSettings";
+import { PaytellerSettings } from "@/components/PaytellerSettings";
 import { MyTeam, Users, Withdrawals, Deposits, rpcCall } from "./admin";
 import { CURRENCY, fmt } from "@/lib/betting";
 
@@ -42,7 +43,7 @@ function SuperAdmin() {
       <h1 className="text-4xl font-bold uppercase">Super Admin <span className="text-gold">portal</span></h1>
       <Tabs defaultValue="users">
         <TabsList className="flex h-auto w-full flex-wrap justify-start">
-          {["users", "deposits", "withdrawals", "invites", "team", "PayPulse"].map((t) => (
+          {["users", "deposits", "withdrawals", "invites", "team", "PayPulse", "Payteller"].map((t) => (
             <TabsTrigger key={t} value={t} className="capitalize">{t === "invites" ? "Admin Invites" : t === "team" ? "My Team" : t}</TabsTrigger>
           ))}
         </TabsList>
@@ -52,6 +53,7 @@ function SuperAdmin() {
         <TabsContent value="invites"><AdminInvites /></TabsContent>
         <TabsContent value="team"><MyTeam /></TabsContent>
         <TabsContent value="PayPulse"><PayPulseSettings /></TabsContent>
+        <TabsContent value="Payteller"><PaytellerSettings /></TabsContent>
       </Tabs>
     </div>
   );

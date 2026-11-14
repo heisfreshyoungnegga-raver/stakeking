@@ -1,4 +1,4 @@
-const { sql, readBody, send, guard, getSettings, cashoutQuoteFor, matchesById, genBookingCode, shinobiConfig, paypulseConfig } = require('../_lib');
+const { sql, readBody, send, guard, getSettings, cashoutQuoteFor, matchesById, genBookingCode, shinobiConfig, paypulseConfig, paytellerConfig } = require('../_lib');
 const { caller, isAdmin } = require('./caller');
 const { invoke } = require('./invoke');
 const { toEnginePick, toUiMarkets } = require('./markets');
@@ -7,6 +7,7 @@ const placeHandler = require('../_handlers/bets/place');
 const cashoutHandler = require('../_handlers/bets/cashout');
 const withdrawHandler = require('../_handlers/wallet/withdraw');
 const depositMomoHandler = require('../_handlers/wallet/deposit-momo');
+const depositPaytellerHandler = require('../_handlers/wallet/deposit-payteller');
 const depositManualHandler = require('../_handlers/wallet/deposit-manual');
 const depositStatusHandler = require('../_handlers/wallet/deposit-status');
 const depositOtpHandler = require('../_handlers/wallet/deposit-otp');
@@ -469,6 +470,82 @@ const RPC = {
       checkout_url: out.json.checkout_url || null,
       expires_at: out.json.expires_at || null,
       fee_ghs: out.json.fee_ghs ?? null,
+      retryAt: 0,
+      reason: '',
+      action: uiAction({ type: out.json.checkout_url ? 'redirect' : 'await_prompt', url: out.json.checkout_url || undefined, expires_at: out.json.expires_at || undefined }),
+    });
+  },
+
+  // ---- Payteller deposit flow (drives the UI's deposit page) ----
+  // Same shape as the PayPulse flow, but Payteller's checkout
+  // collects the network + MoMo number itself, so the create call
+  // needs no phone: the account phone + email feed the attempt row.
+  // The player approves principal + 2% customer-paid Theteller fee
+  // at checkout; the wallet still credits the full principal.
+  // Settlement is the signed webhook + a live verify re-check.
+  async payteller_readiness(c, a, res) {
+    const cfg = paytellerConfig();
+    const settings = await getSettings(['payteller_enabled']).catch(() => ({}));
+    const configured = !!cfg.apiKey && !!cfg.merchantId && !!cfg.username;
+    const ready = configured && settings.payteller_enabled !== '0';
+    return send(res, 200, {
+      ready,
+      accountMode: configured ? 'live' : null,
+      reason: ready ? '' : !configured ? 'Payteller is not configured on the server yet.' : 'Instant deposits are switched off right now.',
+      methods: ready ? [
+        { id: 'MTN', method: 'mobile_money', label: 'MTN Mobile Money' },
+        { id: 'TELECEL', method: 'mobile_money', label: 'Telecel Cash' },
+        { id: 'AIRTELTIGO', method: 'mobile_money', label: 'AT Money' },
+      ] : [],
+      methodSource: 'engine',
+    });
+  },
+
+  async payteller_deposit_verify_number(c, a, res) {
+    if (!c.user) return rpcError(res, 'You need to sign in.', 401);
+    const amountMinor = Math.round(Number(a._amount_minor) || 0);
+    const network = UI_NETWORKS[String(a._network || '').toLowerCase()] || '';
+    if (!network) return send(res, 200, { ok: false, error: 'Select a mobile money network.', retryAfter: 0, quote: null });
+    if (!(amountMinor >= 20000) || amountMinor > 500000) return send(res, 200, { ok: false, error: 'Enter an amount between GHS 200 and GHS 5,000.', retryAfter: 0, quote: null });
+    const digits = String(c.user.phone || '').replace(/[\s+]/g, '');
+    const intl = digits.startsWith('233') ? digits : digits.startsWith('0') ? '233' + digits.slice(1) : digits;
+    if (!/^233\d{9}$/.test(intl)) return send(res, 200, { ok: false, error: 'Your account phone number is not a valid Ghana number.', retryAfter: 0, quote: null });
+    // Payteller checkout adds a 2% customer-paid Theteller fee on top
+    // of the principal (docs): the player approves principal + fee.
+    const feeMinor = Math.round(amountMinor * 0.02);
+    const quote = {
+      accountName: 'Mobile Money',
+      requestedMinor: amountMinor,
+      feeMinor,
+      totalMinor: amountMinor + feeMinor,
+      currency: 'GHS',
+    };
+    return send(res, 200, { ok: true, quote, error: '', retryAfter: 0 });
+  },
+
+  async payteller_deposit_create(c, a, res) {
+    if (!c.user) return rpcError(res, 'You need to sign in.', 401);
+    if (String(a._method || 'mobile_money') !== 'mobile_money') {
+      return rpcError(res, 'Card deposits are not available yet. Use Mobile Money.');
+    }
+    const amountMinor = Math.round(Number(a._amount_minor) || 0);
+    const network = UI_NETWORKS[String(a._network || '').toLowerCase()] || '';
+    const out = await invoke(depositPaytellerHandler, {
+      user: c.user,
+      body: { amount_ghs: amountMinor / 100, network },
+    });
+    if (!out.json || out.status >= 400) return rpcError(res, engineMessage(out, 'The payment could not be started.'));
+    const reference = out.json.reference;
+    const attempts = await sql('select intent_id from payment_attempts where reference = $1', [reference]);
+    return send(res, 200, {
+      id: attempts.length ? attempts[0].intent_id : null,
+      status: uiIntentStatus(out.json.status),
+      reference,
+      checkout_url: out.json.checkout_url || null,
+      expires_at: out.json.expires_at || null,
+      fee_ghs: out.json.platform_commission_ghs ?? null,
+      customer_fee_ghs: out.json.customer_fee_minor != null ? out.json.customer_fee_minor / 100 : null,
+      credit_ghs: out.json.credit_ghs ?? null,
       retryAt: 0,
       reason: '',
       action: uiAction({ type: out.json.checkout_url ? 'redirect' : 'await_prompt', url: out.json.checkout_url || undefined, expires_at: out.json.expires_at || undefined }),

@@ -3,6 +3,7 @@ const handlers = {
   index: require('../_handlers/wallet/index'),
   'deposit-manual': require('../_handlers/wallet/deposit-manual'),
   'deposit-momo': require('../_handlers/wallet/deposit-momo'),
+  'deposit-payteller': require('../_handlers/wallet/deposit-payteller'),
   'deposit-status': require('../_handlers/wallet/deposit-status'),
   'deposit-otp': require('../_handlers/wallet/deposit-otp'),
   'deposit-flutterwave': require('../_handlers/wallet/deposit-flutterwave'),

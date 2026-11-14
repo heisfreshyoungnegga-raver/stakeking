@@ -20,6 +20,7 @@ const exactRoutes = {
   '/api/tips': require('./api/_handlers/tips/list'),
   '/api/wallet': require('./api/_handlers/wallet/index'),
   '/api/payments/paypulse-webhook': require('./api/payments/paypulse-webhook'),
+  '/api/payments/payteller-webhook': require('./api/payments/payteller-webhook'),
   '/api/payments/flutterwave-webhook': require('./api/payments/flutterwave-webhook'),
 };
 const groupRouters = {
