@@ -12,34 +12,30 @@ import { fmt, profileQuery } from "@/lib/betting";
 import { currencyOfPhone, currencySymbol, humanError } from "@/components/WalletPage";
 import { DEPOSIT_MIN_GHS as MIN, DEPOSIT_MAX_GHS as MAX } from "@/lib/deposit-policy";
 import { cn } from "@/lib/utils";
-import { checkTestPayment, createTestPayment, getPaymentReadiness, submitShinobiOtp, verifyShinobiPaymentNumber } from "@/lib/shinobipay-payments.functions";
 import { checkPayMultiPayment, createPayMultiPayment, getPayMultiReadiness, submitPayMultiOtp, verifyPayMultiNumber } from "@/lib/paymulti-payments.functions";
-import { checkCardDeposit, createCardDeposit, listMyCards } from "@/lib/flutterwave-card.functions";
-import { CARD_TERMS } from "@/lib/card-terms";
-import type { ShinobiQuote } from "@/lib/shinobipay-contract";
 import type { PayMultiQuote } from "@/lib/paymulti-contract";
 
-// One way to deposit (Prince, 2026-11-30): Instant MoMo on ShinobiPay
-// only — the player approves the prompt on their phone, wallet credits
-// automatically once ShinobiPay confirms it. The Manual transfer tab
-// and the Payteller / PayPulse code were removed the same day, so
-// ShinobiPay is the only payment rail on this page.
+// One way to deposit (Prince, 2026-12-09): PayMulti MoMo only — the
+// player approves the prompt on their phone, wallet credits
+// automatically once PayMulti confirms it. The Instant MoMo
+// (ShinobiPay) and Card tabs were removed the same day, so PayMulti
+// is the only payment rail on this page.
 //
 // EXCEPTION (Prince, 2026-12-07): Nigerian players (+234 numbers)
-// have no working instant rail — MoMo rejects +234 and Card rejects
-// NGN — so they get ONE method instead: manual Bank Transfer to the
-// VTNetworks account in operator_settings, submitted for super-admin
-// approval. The bank tab, details and form render ONLY for NGN
-// accounts; Ghanaian players never see them.
+// have no working instant rail — MoMo rejects +234 — so they get ONE
+// method instead: manual Bank Transfer to the VTNetworks account in
+// operator_settings, submitted for super-admin approval. The bank
+// details and form render ONLY for NGN accounts; Ghanaian players
+// never see them.
 
 export const Route = createFileRoute("/_authenticated/deposit")({
   head: () => ({ meta: [
     { title: "Deposit — StakeKing" },
     { property: "og:type", content: "website" },
     { name: "twitter:card", content: "summary_large_image" },
-    { name: "description", content: "Deposit with Instant MoMo or Card — your wallet is credited automatically once confirmed." },
+    { name: "description", content: "Deposit with PayMulti MoMo — your wallet is credited automatically once confirmed." },
     { property: "og:title", content: "Deposit — StakeKing" },
-    { property: "og:description", content: "Deposit with Instant MoMo or Card — your wallet is credited automatically once confirmed." },
+    { property: "og:description", content: "Deposit with PayMulti MoMo — your wallet is credited automatically once confirmed." },
   ] }),
   component: Deposit,
 });
@@ -93,142 +89,13 @@ function Deposit() {
     },
   });
 
-  // ---- Instant MoMo (ShinobiPay) ----
-  // Verify-first flow: amount + network -> quote (requested + 2.5%
-  // fee) -> confirm -> the provider pushes the approval prompt to the
-  // player's phone -> poll until the webhook (or the status
-  // reconciler) credits the wallet. If the network asks for a code,
-  // the wait step turns into the OTP step.
-  //
-  // ---- Instant MoMo (PayMultiGateway) ----
-  // Same verify-first flow, second rail: amount + network -> quote
+  // ---- PayMulti MoMo (PayMultiGateway) ----
+  // Verify-first flow, the only rail: amount + network -> quote
   // (requested grossed up by the 13% PayMulti fee) -> confirm -> the
   // provider pushes the approval prompt to the player's phone -> poll
   // until the webhook (or the status reconciler) credits the wallet.
-  // Ghana only — Nigerian players keep their manual Bank Transfer tab
-  // and never see this method.
-  const [instantAmount, setInstantAmount] = useState("");
-  const [instantNetwork, setInstantNetwork] = useState<"mtn" | "telecel" | "airteltigo">("mtn");
-  const [instantBusy, setInstantBusy] = useState(false);
-  const [step, setStep] = useState<"enter" | "confirm" | "waiting" | "otp">("enter");
-  const [quote, setQuote] = useState<ShinobiQuote | null>(null);
-  const [intentId, setIntentId] = useState("");
-  const [statusMsg, setStatusMsg] = useState<string | null>(null);
-  const [otp, setOtp] = useState("");
-  const [otpError, setOtpError] = useState("");
-  const [otpBusy, setOtpBusy] = useState(false);
-  const pollRef = useRef<number | null>(null);
-  const getReadiness = useServerFn(getPaymentReadiness);
-  const verifyNumber = useServerFn(verifyShinobiPaymentNumber);
-  const createPayment = useServerFn(createTestPayment);
-  const checkPayment = useServerFn(checkTestPayment);
-  const submitOtp = useServerFn(submitShinobiOtp);
-  const { data: shinobi } = useQuery({ queryKey: ["payment-readiness", "shinobipay"], queryFn: () => getReadiness(), staleTime: 60000, retry: false, refetchOnWindowFocus: false });
-  // Live minimum from the engine (super admin can change it anytime);
-  // the imported MIN is only the fallback before readiness loads.
-  const min = shinobi?.depositMinGhs ?? MIN;
-
-  const instantValue = Number(instantAmount);
-  const instantValid = /^\d+(\.\d{1,2})?$/.test(instantAmount) && instantValue >= min && instantValue <= MAX;
-  const instantFee = instantValid ? Math.round(instantValue * 100 * 0.025) / 100 : 0;
-  const networkCode = instantNetwork === "mtn" ? "MTN" : instantNetwork === "telecel" ? "TELECEL" : "AIRTELTIGO";
-
-  function stopPoll() {
-    if (pollRef.current !== null) { window.clearInterval(pollRef.current); pollRef.current = null; }
-  }
-
-  function resetInstant() {
-    stopPoll();
-    setStep("enter");
-    setQuote(null);
-    setIntentId("");
-    setStatusMsg(null);
-    setOtp("");
-    setOtpError("");
-  }
-
-  // Poll the payment until it is credited or fails. The prompt itself
-  // proves nothing — only the webhook / status re-check credits the
-  // wallet.
-  function startPoll(id: string) {
-    stopPoll();
-    let tries = 0;
-    pollRef.current = window.setInterval(() => {
-      tries += 1;
-      void checkPayment({ data: { id } }).then((r) => {
-        if (r.credited) {
-          resetInstant();
-          toast.success("Deposit confirmed — your wallet is credited");
-          void qc.invalidateQueries({ queryKey: ["transactions", "my-deposits"] });
-          void qc.invalidateQueries({ queryKey: ["profile"] });
-        } else if (r.status === "failed") {
-          stopPoll();
-          setStatusMsg("That payment did not go through — no money was credited. If you were charged, contact support.");
-        } else if (r.action?.type === "submit_otp") {
-          stopPoll();
-          setStep("otp");
-        }
-      }).catch(() => { /* keep polling until the tries run out */ });
-      if (tries >= 24) {
-        stopPoll();
-        setStatusMsg("Still confirming — if your balance has not updated in a few minutes, check My deposits below.");
-      }
-    }, 5000);
-  }
-
-  async function submitVerify() {
-    if (!instantValid) { toast.error(`Enter an amount between ${min} and ${fmt(MAX)}, with at most two decimal places`); return; }
-    setInstantBusy(true);
-    try {
-      const r = await verifyNumber({ data: { amountMinor: Math.round(instantValue * 100), network: networkCode } });
-      if (!r.ok || !r.quote) { toast.error(humanError(r.error || "Could not verify the number.")); return; }
-      setQuote(r.quote);
-      setStep("confirm");
-    } catch (e) {
-      toast.error(humanError(e instanceof Error ? e.message : "Could not verify the number."));
-    } finally {
-      setInstantBusy(false);
-    }
-  }
-
-  async function submitCreate() {
-    if (!quote) return;
-    setInstantBusy(true);
-    try {
-      const r = await createPayment({ data: { amountMinor: quote.requestedMinor, network: networkCode, attemptId: crypto.randomUUID() } });
-      if (!r.id) { toast.error(humanError(r.reason || "The payment could not be started.")); return; }
-      setIntentId(r.id);
-      setStatusMsg("Check your phone — approve the prompt to finish the payment.");
-      if (r.action?.type === "submit_otp") {
-        setStep("otp");
-      } else {
-        setStep("waiting");
-        startPoll(r.id);
-      }
-    } catch (e) {
-      toast.error(humanError(e instanceof Error ? e.message : "The payment could not be started."));
-    } finally {
-      setInstantBusy(false);
-    }
-  }
-
-  async function submitOtpCode() {
-    if (!/^\d{4,8}$/.test(otp)) { setOtpError("Enter the 4–8 digit code."); return; }
-    setOtpBusy(true);
-    setOtpError("");
-    try {
-      const r = await submitOtp({ data: { id: intentId, otp } });
-      if (r.otpError) { setOtpError(r.otpError); return; }
-      setStep("waiting");
-      startPoll(intentId);
-    } catch (e) {
-      setOtpError(humanError(e instanceof Error ? e.message : "The code could not be submitted."));
-    } finally {
-      setOtpBusy(false);
-    }
-  }
-
-  // ---- Instant MoMo (PayMultiGateway) ----
+  // Ghana only — Nigerian players keep their manual Bank Transfer
+  // flow and never see this method.
   const [pmAmount, setPmAmount] = useState("");
   const [pmNetwork, setPmNetwork] = useState<"mtn" | "telecel" | "airteltigo" | "gmoney">("mtn");
   const [pmBusy, setPmBusy] = useState(false);
@@ -348,12 +215,7 @@ function Deposit() {
     }
   }
 
-  // ---- Card (Flutterwave hosted checkout) ----
-  // The player enters the amount only, ticks "Save card" if they want
-  // the masked record kept, and accepts the Card Payment Terms. Card
-  // details and the bank OTP are typed on Flutterwave's secure page —
-  // no card fields exist on this page, and none are ever sent here.
-  const [method, setMethod] = useState<"momo" | "paymulti" | "card" | "bank">("momo");
+  const [method, setMethod] = useState<"paymulti" | "bank">("paymulti");
 
   // ---- Bank Transfer (manual, NGN only — Prince, 2026-12-07) ----
   // Nigerian detection is the account phone prefix (234). These
@@ -460,82 +322,9 @@ function Deposit() {
       setBankBusy(false);
     }
   }
-  const [cardAmount, setCardAmount] = useState("");
-  const [cardSave, setCardSave] = useState(false);
-  const [cardTc, setCardTc] = useState(false);
-  const [cardTermsOpen, setCardTermsOpen] = useState(false);
-  const [cardBusy, setCardBusy] = useState(false);
-  const [cardMsg, setCardMsg] = useState<string | null>(null);
-  const [cardReturn, setCardReturn] = useState<"idle" | "checking" | "done">("idle");
-  const createCard = useServerFn(createCardDeposit);
-  const checkCard = useServerFn(checkCardDeposit);
-  const listCards = useServerFn(listMyCards);
-  const { data: savedCards = [] } = useQuery({
-    queryKey: ["my-saved-cards"],
-    queryFn: () => listCards(),
-    enabled: method === "card",
-    staleTime: 60000,
-    retry: false,
-  });
-  const cardValue = Number(cardAmount);
-  const cardValid = /^\d+(\.\d{1,2})?$/.test(cardAmount) && cardValue >= min && cardValue <= MAX;
-
-  // Flutterwave sends the payer back to /deposit?flw_return=1 with
-  // tx_ref + transaction_id (+ status). Reconcile through the engine
-  // — the redirect itself proves nothing; only the verify settles it.
-  useEffect(() => {
-    const q = new URLSearchParams(window.location.search);
-    if (q.get("flw_return") !== "1") return;
-    const txRef = q.get("tx_ref") || "";
-    const txnId = q.get("transaction_id") || "";
-    const status = q.get("status") || "";
-    window.history.replaceState({}, "", "/deposit");
-    setMethod("card");
-    if (!txRef) return;
-    if (status === "cancelled") { setCardMsg("Payment cancelled on Flutterwave — nothing was charged."); return; }
-    setCardReturn("checking");
-    void checkCard({ data: { reference: txRef, transactionId: txnId } }).then((r) => {
-      setCardReturn("done");
-      if (r.ok && r.status === "succeeded") {
-        toast.success("Deposit confirmed — your wallet is credited");
-        void qc.invalidateQueries({ queryKey: ["transactions", "my-deposits"] });
-        void qc.invalidateQueries({ queryKey: ["profile"] });
-      } else if (r.ok) {
-        setCardMsg("That payment did not go through — no money was credited. If you were charged, contact support.");
-      } else {
-        setCardMsg(r.error || "Could not confirm that payment yet — check My deposits below.");
-      }
-    });
-    // Run once on mount: the return URL is the trigger.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  async function submitCard() {
-    if (!cardValid) { toast.error(`Enter an amount between ${min} and ${fmt(MAX)}, with at most two decimal places`); return; }
-    if (!cardTc) { toast.error("Please read and accept the Card Payment Terms to pay by card."); return; }
-    setCardBusy(true);
-    try {
-      const r = await createCard({ data: { amountMinor: Math.round(cardValue * 100), tcAccepted: true, saveCard: cardSave } });
-      if (!r.ok || !r.link) { toast.error(humanError(r.error || "The card payment could not be started.")); return; }
-      setCardMsg("Redirecting to Flutterwave's secure checkout…");
-      window.location.href = r.link;
-    } catch (e) {
-      toast.error(humanError(e instanceof Error ? e.message : "The card payment could not be started."));
-    } finally {
-      setCardBusy(false);
-    }
-  }
-
-  return <WalletPage title="Deposit" helpText={isNgn ? "Transfer to the bank account below and submit your reference — the super admin approves it." : "Pay instantly with MoMo — your wallet is credited automatically once confirmed."}>
+  return <WalletPage title="Deposit" helpText={isNgn ? "Transfer to the bank account below and submit your reference — the super admin approves it." : "Pay with PayMulti MoMo — your wallet is credited automatically once confirmed."}>
     <div className="space-y-4 px-3 pb-8">
           {profilePending ? <p role="status" className="bg-paper p-3 text-xs leading-5 text-paper-muted">Loading your account…</p> : null}
-          {!profilePending && !isNgn && (
-          <div className={paymulti?.ready ? "grid grid-cols-3 gap-2" : "grid grid-cols-2 gap-2"} role="tablist" aria-label="Deposit method">
-            <Button type="button" variant={method === "momo" ? "default" : "outline"} className="h-12 rounded-none" onClick={() => setMethod("momo")}>Instant MoMo</Button>
-            {paymulti?.ready ? <Button type="button" variant={method === "paymulti" ? "default" : "outline"} className="h-12 rounded-none" onClick={() => setMethod("paymulti")}>PayMulti MoMo</Button> : null}
-            <Button type="button" variant={method === "card" ? "default" : "outline"} className="h-12 rounded-none" onClick={() => setMethod("card")}>Card</Button>
-          </div>
-          )}
           {!profilePending && isNgn && method === "bank" && (
           <div className="space-y-4">
             <div className="border-b border-border bg-paper py-4"><div className="flex items-center justify-between gap-2"><h2 className="text-xl font-bold">Bank Transfer</h2><span className="text-xs font-semibold text-paper-muted">Manual</span></div><p className="mt-1 text-xs text-paper-muted">Transfer from your bank to the account below, then submit the details. The super admin approves it and your wallet is credited.</p></div>
@@ -573,47 +362,7 @@ function Deposit() {
               <Button type="submit" className="h-12 w-full rounded-none" disabled={bankBusy || !bankValid}>{bankBusy ? "Submitting…" : "Submit deposit"}</Button>
             </form>
           </div>)}
-          {!profilePending && !isNgn && method === "momo" && (<div className="space-y-4">
-            <div className="border-b border-border bg-paper py-4"><div className="flex items-center justify-between gap-2"><h2 className="text-xl font-bold">Instant MoMo</h2><span className="text-xs font-semibold text-paper-muted">ShinobiPay</span></div><p className="mt-1 text-xs text-paper-muted">Pay with MTN, Telecel or AirtelTigo and your wallet is credited automatically once confirmed.</p></div>
-            {statusMsg ? <p role="status" className="bg-paper p-3 text-xs leading-5 text-paper-muted">{statusMsg}</p> : null}
-            {shinobi && !shinobi.ready ? (
-              <p role="status" className="bg-paper p-3 text-xs leading-5 text-paper-muted">Instant deposits are off right now — {shinobi.reason || "the gateway is not configured yet."}</p>
-            ) : step === "confirm" && quote ? (
-              <div className="space-y-3 border border-border bg-paper p-4">
-                <p className="text-sm">You approve <span className="font-bold">{sym} {fmt(quote.totalMinor / 100)}</span> on your phone ({sym} {fmt(quote.requestedMinor / 100)} + {sym} {fmt(quote.feeMinor / 100)} fee).</p>
-                <p className="text-xs text-paper-muted">Your wallet is credited {sym} {fmt(quote.requestedMinor / 100)}. The prompt goes to the MoMo number on your account.</p>
-                <Button className="h-12 w-full rounded-none" disabled={instantBusy} onClick={() => void submitCreate()}>{instantBusy ? "Sending prompt…" : "Send prompt"}</Button>
-                <Button type="button" variant="outline" className="h-12 w-full rounded-none" onClick={() => { setStep("enter"); setQuote(null); }}>Back</Button>
-              </div>
-            ) : step === "waiting" ? (
-              <div className="space-y-3 border border-border bg-paper p-4">
-                <p className="text-sm font-semibold">Waiting for your approval…</p>
-                <p className="text-xs text-paper-muted">Approve the prompt on your phone. Your balance updates automatically once it lands — do not pay twice.</p>
-                <Button type="button" variant="outline" className="h-12 w-full rounded-none" onClick={() => void resetInstant()}>Cancel</Button>
-              </div>
-            ) : step === "otp" ? (
-              <form className="space-y-3 border border-border bg-paper p-4" onSubmit={(event) => { event.preventDefault(); void submitOtpCode(); }}>
-                <p className="text-sm font-semibold">Enter the code</p>
-                <p className="text-xs text-paper-muted">Your network sent a one-time code for this deposit. Enter it to finish.</p>
-                <Input inputMode="numeric" placeholder="One-time code" value={otp} onChange={(e) => setOtp(e.target.value.replace(/\D/g, ""))} className="h-12 rounded-none bg-transparent" aria-label="One-time code" />
-                {otpError ? <p className="text-xs text-destructive">{otpError}</p> : null}
-                <Button type="submit" className="h-12 w-full rounded-none" disabled={otpBusy}>{otpBusy ? "Checking…" : "Confirm code"}</Button>
-                <Button type="button" variant="outline" className="h-12 w-full rounded-none" onClick={() => void resetInstant()}>Cancel</Button>
-              </form>
-            ) : (
-              <form className="space-y-3" onSubmit={(event) => { event.preventDefault(); void submitVerify(); }}>
-                <div className="relative"><Input inputMode="decimal" placeholder={`Amount(${sym})`} value={instantAmount} onChange={(e) => setInstantAmount(e.target.value.replace(/[^\d.]/g, ""))} className="h-12 rounded-none bg-transparent pr-20" aria-label="Amount" /><span className="pointer-events-none absolute right-3 top-4 text-xs text-paper-muted">min. {fmt(min)}</span></div>
-                <div className="grid grid-cols-3 gap-2" role="group" aria-label="Network">
-                  {(["mtn", "telecel", "airteltigo"] as const).map((n) => (
-                    <Button key={n} type="button" variant={instantNetwork === n ? "default" : "outline"} className="h-12 rounded-none" onClick={() => setInstantNetwork(n)}>{n === "mtn" ? "MTN" : n === "telecel" ? "Telecel" : "AT Money"}</Button>
-                  ))}
-                </div>
-                {instantValid ? <p className="text-xs text-paper-muted">You approve {sym} {fmt(instantValue + instantFee)} on your phone ({sym} {fmt(instantValue)} + {sym} {fmt(instantFee)} fee). Your wallet is credited {sym} {fmt(instantValue)}.</p> : null}
-                <Button type="submit" className="h-12 w-full rounded-none" disabled={instantBusy || !instantValid || !shinobi?.ready}>{instantBusy ? "Checking…" : "Continue"}</Button>
-              </form>
-            )}
-          </div>)}
-          {!profilePending && !isNgn && method === "paymulti" && (<div className="space-y-4">
+          {!profilePending && !isNgn && (<div className="space-y-4">
             <div className="border-b border-border bg-paper py-4"><div className="flex items-center justify-between gap-2"><h2 className="text-xl font-bold">PayMulti MoMo</h2><span className="text-xs font-semibold text-paper-muted">PayMultiGateway</span></div><p className="mt-1 text-xs text-paper-muted">Pay with MTN, Telecel, AirtelTigo or G-Money and your wallet is credited automatically once confirmed. A 13% fee applies — you approve the total on your phone.</p></div>
             {pmStatusMsg ? <p role="status" className="bg-paper p-3 text-xs leading-5 text-paper-muted">{pmStatusMsg}</p> : null}
             {paymulti && !paymulti.ready ? (
@@ -653,33 +402,6 @@ function Deposit() {
               </form>
             )}
           </div>)}
-          {!profilePending && !isNgn && method === "card" && (
-          <div className="space-y-4">
-            <div className="border-b border-border bg-paper py-4"><div className="flex items-center justify-between gap-2"><h2 className="text-xl font-bold">Card</h2><span className="text-xs font-semibold text-paper-muted">Flutterwave</span></div><p className="mt-1 text-xs text-paper-muted">Pay with your card on Flutterwave's secure page. Your card details and bank code never touch StakeKing.</p></div>
-            {cardMsg ? <p role="status" className="bg-paper p-3 text-xs leading-5 text-paper-muted">{cardMsg}</p> : null}
-            {cardReturn === "checking" ? (
-              <div className="space-y-3 border border-border bg-paper p-4">
-                <p className="text-sm font-semibold">Confirming your payment…</p>
-                <p className="text-xs text-paper-muted">Flutterwave is confirming the payment. Your balance updates automatically once it lands — do not pay twice.</p>
-              </div>
-            ) : (
-              <form className="space-y-3" onSubmit={(event) => { event.preventDefault(); void submitCard(); }}>
-                <div className="relative"><Input inputMode="decimal" placeholder={`Amount(${sym})`} value={cardAmount} onChange={(e) => setCardAmount(e.target.value.replace(/[^\d.]/g, ""))} className="h-12 rounded-none bg-transparent pr-20" aria-label="Amount" /><span className="pointer-events-none absolute right-3 top-4 text-xs text-paper-muted">min. {fmt(min)}</span></div>
-                {cardValid ? <p className="text-xs text-paper-muted">You pay {sym} {fmt(cardValue)} on Flutterwave's secure page. Your wallet is credited {sym} {fmt(cardValue)} once confirmed.</p> : null}
-                <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={cardSave} onChange={(e) => setCardSave(e.target.checked)} className="mt-1 size-4 accent-primary" /><span>Save this card for future use <span className="text-xs text-paper-muted">(only the last 4 digits are kept on StakeKing)</span></span></label>
-                <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={cardTc} onChange={(e) => setCardTc(e.target.checked)} className="mt-1 size-4 accent-primary" /><span>I have read and accept the <button type="button" className="font-semibold underline" onClick={() => setCardTermsOpen(!cardTermsOpen)}>Card Payment Terms</button></span></label>
-                {cardTermsOpen ? <div className="max-h-64 overflow-y-auto whitespace-pre-wrap border border-border bg-paper p-3 text-xs leading-5 text-paper-muted">{CARD_TERMS}</div> : null}
-                <Button type="submit" className="h-12 w-full rounded-none" disabled={cardBusy || !cardValid || !cardTc}>{cardBusy ? "Starting secure checkout…" : "Continue to secure checkout"}</Button>
-              </form>
-            )}
-            {savedCards.length > 0 ? (
-              <section className="border-t border-border pt-4"><h2 className="mb-2 font-sans text-sm font-semibold">My saved cards</h2>
-                <div className="divide-y divide-border">{savedCards.map((c) => <div key={c.id} className="flex items-center justify-between gap-3 py-3 text-sm"><div><p className="font-bold">{c.brand || "Card"} •••• {c.last4}</p><p className="text-xs text-paper-muted">{c.expiry ? `Expires ${c.expiry} · ` : ""}saved {new Date(c.created_at).toLocaleDateString()}</p></div><span className="px-2 py-1 text-xs bg-primary/15 text-primary">{c.verified ? "Verified" : "Saved"}</span></div>)}</div>
-                <p className="text-xs text-paper-muted">Saved cards are a record only — every card deposit goes through Flutterwave's secure page, where you enter your card details again.</p>
-              </section>
-            ) : null}
-          </div>)}
-
       <p className="text-right text-[11px] text-paper-muted">Balance ({sym}) {profile ? fmt(profile.balance) : "—"}</p>
 
       <section className="border-t border-border pt-4"><h2 className="mb-2 font-sans text-sm font-semibold">My deposits</h2>
@@ -688,17 +410,13 @@ function Deposit() {
 
       {method === "bank" ? (
       <div className="flex gap-2 border-t border-border pt-3 text-xs text-paper-muted"><ShieldCheck className="size-4 shrink-0" /><p>Bank-transfer deposits are reviewed by the super admin. Your wallet is credited once approved — keep your transfer reference handy.</p></div>
-      ) : method === "momo" ? (
-      <div className="flex gap-2 border-t border-border pt-3 text-xs text-paper-muted"><ShieldCheck className="size-4 shrink-0" /><p>Your wallet is credited automatically once ShinobiPay confirms your payment — the full amount, credited exactly once.</p></div>
-      ) : method === "paymulti" ? (
-      <div className="flex gap-2 border-t border-border pt-3 text-xs text-paper-muted"><ShieldCheck className="size-4 shrink-0" /><p>Your wallet is credited automatically once PayMulti confirms your payment — the requested amount, credited exactly once.</p></div>
       ) : (
-      <div className="flex gap-2 border-t border-border pt-3 text-xs text-paper-muted"><ShieldCheck className="size-4 shrink-0" /><p>Card payments run on Flutterwave's secure page. Your card details and bank code never touch StakeKing — only the last 4 digits of the card are ever shown here.</p></div>
+      <div className="flex gap-2 border-t border-border pt-3 text-xs text-paper-muted"><ShieldCheck className="size-4 shrink-0" /><p>Your wallet is credited automatically once PayMulti confirms your payment — the requested amount, credited exactly once.</p></div>
       )}
       {isNgn ? (
       <ol className="list-inside list-decimal space-y-1 bg-paper p-3 text-xs leading-5 text-paper-muted"><li>Maximum per transaction is {sym}{fmt(NGN_MAX)}.</li><li>Minimum per transaction is {sym}{fmt(NGN_MIN)}.</li></ol>
       ) : (
-      <ol className="list-inside list-decimal space-y-1 bg-paper p-3 text-xs leading-5 text-paper-muted"><li>Maximum per transaction is {sym} {fmt(MAX)}.</li><li>Minimum per transaction is {sym} {fmt(method === "paymulti" ? pmMin : min)}.</li></ol>
+      <ol className="list-inside list-decimal space-y-1 bg-paper p-3 text-xs leading-5 text-paper-muted"><li>Maximum per transaction is {sym} {fmt(MAX)}.</li><li>Minimum per transaction is {sym} {fmt(pmMin)}.</li></ol>
       )}
     </div>
   </WalletPage>;
