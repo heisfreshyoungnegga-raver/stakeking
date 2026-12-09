@@ -2,15 +2,16 @@ import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { z } from "zod";
 import { toast } from "sonner";
-import { Eye, EyeOff } from "lucide-react";
+import { Eye, EyeOff, Lock } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import { AuthCard } from "@/components/AuthCard";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { COUNTRIES, passwordStrength } from "@/lib/betting";
+import { passwordStrength } from "@/lib/betting";
 import { cn } from "@/lib/utils";
-import { ghanaPhone } from "@/lib/ghana-phone";
+import { humanError } from "@/components/WalletPage";
+import { COUNTRY_CODES, normalizePhone } from "@/components/PhoneVerification";
 
 export const Route = createFileRoute("/register")({
   head: () => ({
@@ -27,7 +28,9 @@ export const Route = createFileRoute("/register")({
 });
 
 function isAdult(dob: string) {
-  const d = new Date(dob + "T00:00:00Z");
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dob.trim());
+  if (!m) return false;
+  const d = new Date(`${m[1]}-${m[2]}-${m[3]}T00:00:00Z`);
   if (Number.isNaN(d.getTime())) return false;
   const now = new Date();
   const adult = new Date(Date.UTC(d.getUTCFullYear() + 18, d.getUTCMonth(), d.getUTCDate()));
@@ -37,9 +40,9 @@ function isAdult(dob: string) {
 const schema = z
   .object({
     fullName: z.string().trim().min(2, "Enter your full name").max(100),
-    dob: z.string().refine(isAdult, "You must be 18 or older"),
+    dob: z.string().refine(isAdult, "Enter your date of birth as YYYY-MM-DD — you must be 18 or older"),
     email: z.string().trim().email("Enter a valid email address").max(255),
-    phone: z.string().trim().refine((v) => ghanaPhone(v) !== null, "Enter a valid Ghana phone number"),
+    phone: z.string().trim().refine((v) => normalizePhone(v) !== null, "Enter a valid phone number"),
     referral: z.string().trim().max(30).optional(),
     password: z.string().min(8, "At least 8 characters").max(72),
     confirm: z.string(),
@@ -53,19 +56,53 @@ function Register() {
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [show, setShow] = useState(false);
   const [loading, setLoading] = useState(false);
+  // Country selector (Prince, 2026-12-07): Nigerians could not sign
+  // up at all — the field was locked to +233. The selected prefix
+  // travels with the number end to end.
+  const [country, setCountry] = useState<(typeof COUNTRY_CODES)[number]>(COUNTRY_CODES[0]);
   // Invite + referral links land here as ?admin_invite=<token> (from the
   // super admin) or ?ref=<code> (an admin's team referral link).
   const [invite, setInvite] = useState("");
+  // Referral lock (Prince, 2026-12-06): a code that arrived on the link
+  // was set by the referrer and cannot be changed or cleared in the UI.
+  // A code the user types themselves stays editable.
+  const [refLocked, setRefLocked] = useState(false);
   useEffect(() => {
     const p = new URLSearchParams(window.location.search);
     const inv = p.get("admin_invite") || "";
     if (inv) setInvite(inv);
     const ref = p.get("ref") || "";
-    if (ref) setF((prev) => ({ ...prev, referral: ref.toUpperCase() }));
+    if (ref) { setF((prev) => ({ ...prev, referral: ref.toUpperCase() })); setRefLocked(true); }
   }, []);
-  const country = COUNTRIES[0];
   const strength = passwordStrength(f.password);
   const set = (k: keyof typeof f, v: string | boolean) => setF((p) => ({ ...p, [k]: v }));
+  // Date of birth as Day / Month / Year dropdowns (Prince, 2026-12-09):
+  // the raw text box let users type bare digits ("20062511") with no
+  // formatting or guidance. The three selects compose the same
+  // YYYY-MM-DD string the form already submits — nothing downstream
+  // changes. Year tops out at (current year − 18) so an under-18 date
+  // can never be picked; isAdult stays as the backstop.
+  const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+  const nowYear = new Date().getFullYear();
+  const DOB_YEARS = Array.from({ length: 100 - 18 + 1 }, (_, i) => nowYear - 18 - i);
+  const [dobDay, setDobDay] = useState("");
+  const [dobMonth, setDobMonth] = useState("");
+  const [dobYear, setDobYear] = useState("");
+  const daysInMonth = (y: string, m: string) => (y && m ? new Date(Number(y), Number(m), 0).getDate() : 31);
+  const dobDays = Array.from({ length: daysInMonth(dobYear, dobMonth) }, (_, i) => i + 1);
+  const composeDob = (d: string, m: string, y: string) =>
+    d && m && y ? `${y}-${m.padStart(2, "0")}-${d.padStart(2, "0")}` : "";
+  const pickDobDay = (d: string) => { setDobDay(d); set("dob", composeDob(d, dobMonth, dobYear)); };
+  const pickDobMonth = (m: string) => {
+    const max = daysInMonth(dobYear, m);
+    const d = dobDay && Number(dobDay) > max ? String(max) : dobDay;
+    setDobMonth(m); setDobDay(d); set("dob", composeDob(d, m, dobYear));
+  };
+  const pickDobYear = (y: string) => {
+    const max = daysInMonth(y, dobMonth);
+    const d = dobDay && Number(dobDay) > max ? String(max) : dobDay;
+    setDobYear(y); setDobDay(d); set("dob", composeDob(d, dobMonth, y));
+  };
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -76,16 +113,16 @@ function Register() {
     }
     setErrors({});
     setLoading(true);
-    const phone = ghanaPhone(r.data.phone) ?? "";
+    const phone = normalizePhone(r.data.phone) ?? "";
     const { data, error } = await supabase.auth.signUp({
       email: r.data.email,
       password: r.data.password,
       options: {
-        data: { full_name: r.data.fullName, date_of_birth: r.data.dob, country: "Ghana", phone, referral_code: r.data.referral || "", ...(invite ? { admin_invite: invite } : {}) },
+        data: { full_name: r.data.fullName, date_of_birth: r.data.dob, country: country.name, phone, referral_code: r.data.referral || "", ...(invite ? { admin_invite: invite } : {}) },
       },
     });
     setLoading(false);
-    if (error) { toast.error(error.message); return; }
+    if (error) { toast.error(humanError(error.message)); return; }
     if (data.session) navigate({ to: "/sports" });
     else if (invite) { toast.success("Admin account created — the super admin will verify it, then you can log in."); navigate({ to: "/login" }); }
     else toast.success("Account created — please log in.");
@@ -107,8 +144,21 @@ function Register() {
           {err("fullName")}
         </div>
         <div>
-          <Label htmlFor="dob">Date of birth</Label>
-          <Input id="dob" type="date" autoComplete="bday" value={f.dob} onChange={(e) => set("dob", e.target.value)} className="mt-1.5 h-11" />
+          <Label htmlFor="dob-day">Date of birth</Label>
+          <div className="mt-1.5 grid grid-cols-[1fr_1.5fr_1fr] gap-2">
+            <select id="dob-day" aria-label="Day of birth" autoComplete="bday-day" value={dobDay} onChange={(e) => pickDobDay(e.target.value)} className="flex h-11 w-full rounded-md border border-input bg-background px-2 text-sm">
+              <option value="" disabled>Day</option>
+              {dobDays.map((d) => <option key={d} value={d}>{d}</option>)}
+            </select>
+            <select id="dob-month" aria-label="Month of birth" autoComplete="bday-month" value={dobMonth} onChange={(e) => pickDobMonth(e.target.value)} className="flex h-11 w-full rounded-md border border-input bg-background px-2 text-sm">
+              <option value="" disabled>Month</option>
+              {MONTHS.map((m, i) => <option key={m} value={i + 1}>{m}</option>)}
+            </select>
+            <select id="dob-year" aria-label="Year of birth" autoComplete="bday-year" value={dobYear} onChange={(e) => pickDobYear(e.target.value)} className="flex h-11 w-full rounded-md border border-input bg-background px-2 text-sm">
+              <option value="" disabled>Year</option>
+              {DOB_YEARS.map((y) => <option key={y} value={y}>{y}</option>)}
+            </select>
+          </div>
           {err("dob")}
         </div>
         <div>
@@ -119,17 +169,18 @@ function Register() {
         <div>
           <Label htmlFor="phone">Phone number</Label>
           <div className="mt-1.5 flex">
-            <span className="flex h-11 items-center gap-1 whitespace-nowrap rounded-l-md border border-r-0 border-input bg-muted px-3 text-sm font-semibold">
-              {country?.flag} {country?.code}
-            </span>
-            <Input id="phone" inputMode="tel" autoComplete="tel-national" placeholder="24 123 4567" value={f.phone} onChange={(e) => set("phone", e.target.value.replace(/\D/g, ""))} className="h-11 rounded-l-none" />
+            <select aria-label="Country code" value={country.code} onChange={(e) => { const c = COUNTRY_CODES.find((x) => x.code === e.target.value) ?? COUNTRY_CODES[0]; setCountry(c); }} className="flex h-11 items-center gap-1 whitespace-nowrap rounded-l-md border border-r-0 border-input bg-muted px-2 text-sm font-semibold">
+              {COUNTRY_CODES.map((c) => <option key={c.code} value={c.code}>{c.flag} {c.code}</option>)}
+            </select>
+            <Input id="phone" inputMode="tel" autoComplete="tel-national" placeholder={country.code === "+234" ? "803 000 0001" : "24 123 4567"} value={f.phone} onChange={(e) => set("phone", e.target.value.replace(/[^\d+]/g, ""))} className="h-11 rounded-l-none" />
           </div>
           {err("phone")}
         </div>
         {!invite && (
           <div>
             <Label htmlFor="referral">Referral code <span className="text-muted-foreground">(optional)</span></Label>
-            <Input id="referral" value={f.referral} onChange={(e) => set("referral", e.target.value.toUpperCase())} className="mt-1.5 h-11 uppercase" />
+            <Input id="referral" value={f.referral} readOnly={refLocked} disabled={refLocked} aria-readonly={refLocked} onChange={(e) => set("referral", e.target.value.toUpperCase())} className="mt-1.5 h-11 uppercase" />
+            {refLocked && <p className="mt-1 flex items-center gap-1 text-xs text-muted-foreground"><Lock className="h-3.5 w-3.5" /> Referral code locked — set by your referrer</p>}
           </div>
         )}
         <div>
@@ -159,7 +210,7 @@ function Register() {
         </div>
         <label className="flex items-start gap-2 text-sm text-muted-foreground">
           <input type="checkbox" checked={f.age} onChange={(e) => set("age", e.target.checked)} className="mt-0.5 h-4 w-4 accent-primary" />
-          I accept the terms and conditions.
+          I accept the <Link to="/terms" className="font-semibold text-primary hover:underline">terms and conditions</Link>.
         </label>
         {err("age")}
         <Button type="submit" variant="brand" size="lg" className="w-full" disabled={loading}>
