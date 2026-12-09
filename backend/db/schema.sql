@@ -50,11 +50,7 @@ insert into operator_settings (key, value) values
   -- Deposit minimums (Prince, 2026-12-07): NGN floor default
   -- ₦25,000; deposit_min_enabled '0' means no minimum at all.
   ('deposit_min_ngn', '25000'),
-  ('deposit_min_enabled', '1'),
-  -- Deposit fee cover (Prince, 2026-12-09): the % of the PayMulti
-  -- deposit fee StakeKing absorbs, default 0 (off). Read live per
-  -- request; super admin edits it in Settings.
-  ('fee_cover_pct', '0')
+  ('deposit_min_enabled', '1')
 on conflict (key) do nothing;
 
 create table if not exists matches (

@@ -13,7 +13,6 @@ import { currencyOfPhone, currencySymbol, humanError } from "@/components/Wallet
 import { DEPOSIT_MIN_GHS as MIN, DEPOSIT_MAX_GHS as MAX } from "@/lib/deposit-policy";
 import { cn } from "@/lib/utils";
 import { checkPayMultiPayment, createPayMultiPayment, getPayMultiReadiness, submitPayMultiOtp, verifyPayMultiNumber } from "@/lib/paymulti-payments.functions";
-import { paymultiCoverMinor } from "@/lib/paymulti-contract";
 import type { PayMultiQuote } from "@/lib/paymulti-contract";
 
 // One way to deposit (Prince, 2026-12-09): PayMulti MoMo only — the
@@ -121,15 +120,7 @@ function Deposit() {
   // PayMulti charges 13% all-in on what the player approves, so the
   // player pays a grossed-up total and the wallet is credited the
   // requested amount. Gross-up: total = ceil(requested / 0.87).
-  // Fee-cover preview (Prince, 2026-12-09): the live fee_cover_pct
-  // from readiness mirrors the server math so the player sees the
-  // covered amount before confirming — the server-computed quote on
-  // the confirm step stays the source of truth.
-  const pmCoverPct = paymulti?.feeCoverPct ?? 0;
-  const pmPreview = pmValid ? paymultiCoverMinor(Math.round(pmValue * 100), pmCoverPct) : null;
-  const pmFee = pmPreview ? pmPreview.feeMinor / 100 : 0;
-  const pmCover = pmPreview ? pmPreview.coverMinor / 100 : 0;
-  const pmTotal = pmPreview ? pmPreview.totalMinor / 100 : 0;
+  const pmFee = pmValid ? Math.ceil(pmValue * 100 / 0.87) / 100 - pmValue : 0;
   const pmNetworkCode = pmNetwork === "mtn" ? "MTN" : pmNetwork === "telecel" ? "TELECEL" : pmNetwork === "airteltigo" ? "AIRTELTIGO" : "GMONEY";
 
   function pmStopPoll() {
@@ -372,13 +363,13 @@ function Deposit() {
             </form>
           </div>)}
           {!profilePending && !isNgn && (<div className="space-y-4">
-            <div className="border-b border-border bg-paper py-4"><div className="flex items-center justify-between gap-2"><h2 className="text-xl font-bold">PayMulti MoMo</h2><span className="text-xs font-semibold text-paper-muted">PayMultiGateway</span></div><p className="mt-1 text-xs text-paper-muted">Pay with MTN, Telecel, AirtelTigo or G-Money and your wallet is credited automatically once confirmed. A 13% fee applies — you approve the total on your phone.{pmCoverPct > 0 ? ` StakeKing covers ${pmCoverPct}% of your deposit.` : ""}</p></div>
+            <div className="border-b border-border bg-paper py-4"><div className="flex items-center justify-between gap-2"><h2 className="text-xl font-bold">PayMulti MoMo</h2><span className="text-xs font-semibold text-paper-muted">PayMultiGateway</span></div><p className="mt-1 text-xs text-paper-muted">Pay with MTN, Telecel, AirtelTigo or G-Money and your wallet is credited automatically once confirmed. A 13% fee applies — you approve the total on your phone.</p></div>
             {pmStatusMsg ? <p role="status" className="bg-paper p-3 text-xs leading-5 text-paper-muted">{pmStatusMsg}</p> : null}
             {paymulti && !paymulti.ready ? (
               <p role="status" className="bg-paper p-3 text-xs leading-5 text-paper-muted">PayMulti deposits are off right now — {paymulti.reason || "the gateway is not configured yet."}</p>
             ) : pmStep === "confirm" && pmQuote ? (
               <div className="space-y-3 border border-border bg-paper p-4">
-                <p className="text-sm">You approve <span className="font-bold">{sym} {fmt(pmQuote.totalMinor / 100)}</span> on your phone ({sym} {fmt(pmQuote.requestedMinor / 100)} + {sym} {fmt(pmQuote.feeMinor / 100)} fee{(pmQuote.coverMinor ?? 0) > 0 ? <> − {sym} {fmt((pmQuote.coverMinor ?? 0) / 100)} covered by StakeKing</> : null}).</p>
+                <p className="text-sm">You approve <span className="font-bold">{sym} {fmt(pmQuote.totalMinor / 100)}</span> on your phone ({sym} {fmt(pmQuote.requestedMinor / 100)} + {sym} {fmt(pmQuote.feeMinor / 100)} fee).</p>
                 <p className="text-xs text-paper-muted">Your wallet is credited {sym} {fmt(pmQuote.requestedMinor / 100)}. The prompt goes to the MoMo number on your account.</p>
                 <Button className="h-12 w-full rounded-none" disabled={pmBusy} onClick={() => void pmSubmitCreate()}>{pmBusy ? "Sending prompt…" : "Send prompt"}</Button>
                 <Button type="button" variant="outline" className="h-12 w-full rounded-none" onClick={() => { setPmStep("enter"); setPmQuote(null); }}>Back</Button>
@@ -406,7 +397,7 @@ function Deposit() {
                     <Button key={n} type="button" variant={pmNetwork === n ? "default" : "outline"} className="h-12 rounded-none px-1 text-xs" onClick={() => setPmNetwork(n)}>{n === "mtn" ? "MTN" : n === "telecel" ? "Telecel" : n === "airteltigo" ? "AT Money" : "G-Money"}</Button>
                   ))}
                 </div>
-                {pmValid && pmPreview ? <p className="text-xs text-paper-muted">You approve {sym} {fmt(pmTotal)} on your phone ({sym} {fmt(pmValue)} + {sym} {fmt(pmFee)} fee{pmCover > 0 ? <> − {sym} {fmt(pmCover)} covered by StakeKing</> : null}). Your wallet is credited {sym} {fmt(pmValue)}.</p> : null}
+                {pmValid ? <p className="text-xs text-paper-muted">You approve {sym} {fmt(pmValue + pmFee)} on your phone ({sym} {fmt(pmValue)} + {sym} {fmt(pmFee)} fee). Your wallet is credited {sym} {fmt(pmValue)}.</p> : null}
                 <Button type="submit" className="h-12 w-full rounded-none" disabled={pmBusy || !pmValid || !paymulti?.ready}>{pmBusy ? "Checking…" : "Continue"}</Button>
               </form>
             )}

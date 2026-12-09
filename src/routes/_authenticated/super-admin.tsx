@@ -404,7 +404,7 @@ function DepositSettings() {
     queryFn: async () => {
       const r = await rpcCall("get_paymulti_settings");
       if (r.error) throw new Error(r.error.message);
-      return r.data as { paymulti_enabled: boolean; fee_cover_pct?: number };
+      return r.data as { paymulti_enabled: boolean };
     },
   });
   const [pmOn, setPmOn] = useState<boolean>();
@@ -412,19 +412,6 @@ function DepositSettings() {
   async function savePm() {
     if (err((await rpcCall("update_paymulti_enabled", { _enabled: pmV })).error)) return;
     toast.success(pmV ? "PayMulti deposits are ON — the PayMulti MoMo tab shows for Ghanaian players" : "PayMulti deposits are OFF — the PayMulti MoMo tab is hidden");
-    qc.invalidateQueries({ queryKey: ["admin", "paymulti-settings"] });
-  }
-  // Deposit fee cover (Prince, 2026-12-09): the % of the PayMulti
-  // deposit fee StakeKing absorbs. Live setting — read per request
-  // by the deposit handler, so it applies to the very next deposit
-  // with no deploy needed. 0 = off, players pay the full 13% fee.
-  const [pmCover, setPmCover] = useState<string>();
-  const pmCoverV = pmCover ?? String(pm?.fee_cover_pct ?? 0);
-  async function savePmCover() {
-    const n = Number(pmCoverV);
-    if (!Number.isInteger(n) || n < 0 || n > 100) { toast.error("Enter a fee cover percent between 0 and 100."); return; }
-    if (err((await rpcCall("update_fee_cover_pct", { _fee_cover_pct: n })).error)) return;
-    toast.success(n === 0 ? "Fee cover is OFF — players pay the full 13% fee" : `StakeKing now covers ${n}% of the PayMulti deposit fee`);
     qc.invalidateQueries({ queryKey: ["admin", "paymulti-settings"] });
   }
   // Withdrawal LIMIT (Prince, 2026-12-07): editable cap + on/off
@@ -499,9 +486,6 @@ function DepositSettings() {
         <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={pmV} onChange={(x) => setPmOn(x.target.checked)} className="mt-1 size-4 accent-primary" /><span>Accept deposits through PayMultiGateway (13% fee)</span></label>
         <p className="text-xs text-muted-foreground">When on, Ghanaian players see a PayMulti MoMo tab on the Deposit page (MTN, Telecel, AirtelTigo, G-Money). The tab only appears once the PayMulti secret key is set in the server env — this switch alone never turns it on. Nigerian players never see it. Applies immediately, no deploy needed.</p>
         <Button variant="brand" onClick={savePm}>Save PayMulti setting</Button>
-        <label className="mt-2 block text-xs font-semibold uppercase text-muted-foreground">Fee cover (%)<Input className="mt-1" inputMode="numeric" value={pmCoverV} onChange={(x) => setPmCover(x.target.value.replace(/[^\d]/g, ""))} placeholder="0" /></label>
-        <p className="text-xs text-muted-foreground">The share of the PayMulti deposit fee StakeKing absorbs — the player is charged less and the platform covers the difference. 6% on a GH₵200 deposit covers GH₵12. 0 means players pay the full 13% fee. Applies immediately, no deploy needed.</p>
-        <Button variant="brand" onClick={savePmCover}>Save fee cover</Button>
       </div>
       <div className="border-t border-border pt-3">
         <p className="text-sm font-semibold">Withdrawal limit</p>

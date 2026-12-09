@@ -1,5 +1,5 @@
 const crypto = require('crypto');
-const { sql, readBody, send, guard, requireAuth, paymultiConfig, paymultiFetch, paymultiCoverMinor, getFeeCoverPct, mapPayMultiStatus, detectNetwork, ensurePaymentTables, ensureAdminTables, getSettings, getDepositFloor, checkDepositAllowed } = require('../../_lib');
+const { sql, readBody, send, guard, requireAuth, paymultiConfig, paymultiFetch, paymultiGrossUpMinor, mapPayMultiStatus, detectNetwork, ensurePaymentTables, ensureAdminTables, getSettings, getDepositFloor, checkDepositAllowed } = require('../../_lib');
 
 // Instant MoMo deposit via PayMultiGateway (Prince 2026-12-09 —
 // built live as a second instant rail beside ShinobiPay, same shape:
@@ -81,28 +81,19 @@ module.exports = guard(async (req, res) => {
       return send(res, 429, { error: 'number_blocked', detail: 'This phone number is temporarily blocked by the payment provider. Please wait about 30 minutes before trying again — repeated tries can extend the block.' });
     }
   }
-  // Gross-up + fee cover (Prince, 2026-12-09): the player approves
-  // the charged total on their phone; PayMulti takes 13% of it and
-  // the wallet is credited exactly the requested amount. The cover
-  // percent is read LIVE from operator_settings on every request
-  // (getFeeCoverPct), so the super admin's change applies to the
-  // very next deposit with no redeploy. The REDUCED total is what
-  // PayMulti is asked to charge and what is stored in charged_minor
-  // — so the webhook/reconciler re-verify (amount == charged_minor)
-  // still passes — and the absorbed pesewas ride on the attempt row
-  // as fee_cover_minor, where the settler's net check subtracts
-  // them. One attempt row per try. Its reference is unique per
-  // merchant account and its id doubles as the Idempotency-Key, so
-  // a retry of THIS call can never create a second charge.
-  const cover = paymultiCoverMinor(amountMinor, await getFeeCoverPct());
-  const chargedMinor = cover.totalMinor;
-  const displayFeeMinor = cover.feeMinor; // full fee before the cover: what the player would have paid extra
-  const coverMinor = cover.coverMinor;
+  // Gross-up: the player approves the charged total on their phone;
+  // PayMulti takes 13% of it and the wallet is credited exactly the
+  // requested amount. One attempt row per try. Its reference is
+  // unique per merchant account and its id doubles as the
+  // Idempotency-Key, so a retry of THIS call can never create a
+  // second charge.
+  const { chargedMinor } = paymultiGrossUpMinor(amountMinor);
+  const displayFeeMinor = chargedMinor - amountMinor; // what the player pays extra: provider fee + at most 1 pesewa of rounding
   const reference = 'dep_' + crypto.randomUUID().replace(/-/g, '');
   const attemptRows = await sql(
-    `insert into payment_attempts (user_id, provider, reference, amount_ghs, amount_minor, charged_minor, fee_cover_minor, phone, network, status)
-     values ($1, 'paymulti', $2, $3, $4, $5, $6, $7, $8, 'created') returning id`,
-    [auth.uid, reference, amountMinor / 100, amountMinor, chargedMinor, coverMinor, intl, net]
+    `insert into payment_attempts (user_id, provider, reference, amount_ghs, amount_minor, charged_minor, phone, network, status)
+     values ($1, 'paymulti', $2, $3, $4, $5, $6, $7, 'created') returning id`,
+    [auth.uid, reference, amountMinor / 100, amountMinor, chargedMinor, intl, net]
   );
   const attemptId = attemptRows[0].id;
 
@@ -143,7 +134,6 @@ module.exports = guard(async (req, res) => {
         : d.next_action || { type: 'await_prompt' },
       charged_total_ghs: chargedMinor / 100,
       fee_ghs: displayFeeMinor / 100,
-      cover_ghs: coverMinor / 100,
       credit_ghs: amountMinor / 100
     });
   }

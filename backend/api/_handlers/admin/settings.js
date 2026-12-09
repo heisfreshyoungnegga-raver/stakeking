@@ -1,6 +1,6 @@
 const { sql, readBody, send, guard, requireAdmin, requireSuperAdmin, ensureAdminTables, getSettings } = require('../../_lib');
 
-const KEYS = ['gateway_enabled', 'paymulti_enabled', 'fee_cover_pct', 'payteller_enabled', 'payouts_frozen', 'admin_commission_pct', 'user_cashback_pct', 'referral_deposit_bonus_ghs', 'referral_deposit_bonus_ngn', 'cashout_margin_pct', 'fx_ngn_per_ghs', 'deposit_bonus_ghs_ratio', 'deposit_bonus_ngn_ratio'];
+const KEYS = ['gateway_enabled', 'paymulti_enabled', 'payteller_enabled', 'payouts_frozen', 'admin_commission_pct', 'user_cashback_pct', 'referral_deposit_bonus_ghs', 'referral_deposit_bonus_ngn', 'cashout_margin_pct', 'fx_ngn_per_ghs', 'deposit_bonus_ghs_ratio', 'deposit_bonus_ngn_ratio'];
 
 // Platform control settings. Any admin can read them (dashboards show
 // the state); only the super admin can change them: the ShinobiPay
@@ -19,14 +19,6 @@ module.exports = guard(async (req, res) => {
   const updates = {};
   if (body.gateway_enabled !== undefined) updates.gateway_enabled = body.gateway_enabled ? '1' : '0';
   if (body.paymulti_enabled !== undefined) updates.paymulti_enabled = body.paymulti_enabled ? '1' : '0';
-  // Deposit fee cover (Prince, 2026-12-09): integer 0–100. Read
-  // live per request by the deposit handler, so it applies
-  // immediately with no redeploy.
-  if (body.fee_cover_pct !== undefined) {
-    const v = Number(body.fee_cover_pct);
-    if (!Number.isInteger(v) || v < 0 || v > 100) return send(res, 400, { error: 'invalid_percent', detail: 'fee_cover_pct must be a whole number between 0 and 100.' });
-    updates.fee_cover_pct = String(v);
-  }
   if (body.payteller_enabled !== undefined) updates.payteller_enabled = body.payteller_enabled ? '1' : '0';
   if (body.payouts_frozen !== undefined) updates.payouts_frozen = body.payouts_frozen ? '1' : '0';
   for (const k of ['admin_commission_pct', 'user_cashback_pct']) {
