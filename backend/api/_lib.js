@@ -624,15 +624,20 @@ async function shinobiFetch(path, { method = 'GET', body, idempotencyKey } = {})
 // key, deposit endpoints answer 503 provider_not_configured; the
 // operator setting paymulti_enabled (default '0', OFF) must also be
 // on, or they answer 503 gateway_disabled.
-// Fee model (docs: 13% all-in, rounded to the nearest pesewa, taken
-// from what the customer pays): the player is charged a grossed-up
-// total and the wallet is credited exactly the requested amount —
-// the same shape as ShinobiPay's +2.5%. Gross-up: charge =
-// ceil(requested / 0.87), fee = round(charge * 0.13), net = charge -
-// fee. Net is always >= requested and at most 1 pesewa over (proven
-// by sweep over every whole-pesewa amount 100..500000); the spare
-// pesewa, when there is one, stays in the merchant balance.
-const PAYMULTI_FEE_RATE = 0.13;
+// Fee model (LIVE rate is 15%, not the 13% the docs claim — proven
+// 2026-12-09 by 9 live verify responses: PayMulti returns
+// net = 0.85 x charged exactly, so the docs' 13% is wrong and the
+// old 13% gross-up stranded every paid deposit, net short of the
+// requested amount. Gross-up uses the live rate, rounded to the
+// nearest pesewa, taken from what the customer pays): the player is
+// charged a grossed-up total and the wallet is credited exactly the
+// requested amount — the same shape as ShinobiPay's +2.5%.
+// Gross-up: charge = ceil(requested / 0.85), fee =
+// round(charge * 0.15), net = charge - fee. Net is always >=
+// requested and at most 1 pesewa over (proven by sweep over every
+// whole-pesewa amount 100..500000); the spare pesewa, when there
+// is one, stays in the merchant balance.
+const PAYMULTI_FEE_RATE = 0.15;
 function paymultiConfig() {
   return {
     apiBase: (process.env.PAYMULTI_API_BASE || 'https://paymultigateway.com/api/v1').replace(/\/$/, ''),
@@ -751,7 +756,7 @@ function ensurePaymentTables() {
       )`);
       await sql(`alter table payment_attempts add column if not exists currency text not null default 'GHS'`);
       // PayMulti grossed charge (Prince, 2026-12-09): the total the
-      // player approved on their phone (requested + 13% fee). The
+      // player approved on their phone (requested + 15% fee). The
       // webhook/reconciler re-verify matches the live payment's
       // amount against this; the wallet is still credited only the
       // requested amount_minor.
@@ -1555,8 +1560,9 @@ async function settleAttempt(attempt) {
 // for (attempt.charged_minor), and its net must cover the requested
 // amount MINUS any fee cover (attempt.fee_cover_minor, Prince
 // 2026-12-09): when StakeKing absorbs part of the fee the merchant
-// genuinely receives less — net is ~0.87 x the reduced charge, so
-// net >= requested − cover always holds (margin ≈ 13% of the cover).
+// genuinely receives less — net is ~0.85 x the reduced charge (live
+// PayMulti rate is 15%, not the documented 13%), so net >=
+// requested − cover always holds (margin ≈ 15% of the cover).
 // Credit happens exactly once, in one statement, for exactly
 // the requested amount (never the grossed prompt amount). The flip
 // only blocks status 'succeeded', so a late confirmation — a

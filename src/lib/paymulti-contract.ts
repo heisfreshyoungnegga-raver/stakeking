@@ -35,16 +35,19 @@ export function paymentStatusLabel(status: string) {
   return "Pending";
 }
 
-// Fee semantics (docs: 13% all-in, rounded to the nearest pesewa,
+// Fee semantics (LIVE rate is 15%, not the 13% the docs claim —
+// proven 2026-12-09 by 9 live verify responses: PayMulti returns
+// net = 0.85 x charged exactly. The old 13% gross-up stranded
+// every paid deposit, net short of the requested amount. Fee is
 // taken from what the customer pays): the customer is charged a
 // grossed-up total and the wallet is credited exactly the requested
-// amount. Gross-up: charge = ceil(requested / 0.87), fee =
-// round(charge * 0.13), net = charge − fee. Net is always >=
+// amount. Gross-up: charge = ceil(requested / 0.85), fee =
+// round(charge * 0.15), net = charge − fee. Net is always >=
 // requested and at most 1 pesewa over (same formula as the engine's
 // paymultiGrossUpMinor — keep both in sync).
 export function paymultiGrossUpMinor(requestedMinor: number): { chargedMinor: number; feeMinor: number; netMinor: number } {
-  const chargedMinor = Math.ceil(requestedMinor / 0.87);
-  const feeMinor = Math.round(chargedMinor * 0.13);
+  const chargedMinor = Math.ceil(requestedMinor / 0.85);
+  const feeMinor = Math.round(chargedMinor * 0.15);
   return { chargedMinor, feeMinor, netMinor: chargedMinor - feeMinor };
 }
 

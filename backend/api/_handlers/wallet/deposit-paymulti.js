@@ -8,11 +8,13 @@ const { sql, readBody, send, guard, requireAuth, paymultiConfig, paymultiFetch, 
 // settlement happens through the shared settlePayMultiAttempt in
 // _lib.js, driven by the webhook first and by the deposit-status
 // reconciler as the safety net.
-// Amounts: the API speaks integer pesewas. PayMulti charges 13%
-// all-in on what the customer pays, so the player is charged a
-// grossed-up total — charge = ceil(requested / 0.87) — and the wallet
-// is later credited exactly the requested amount. GHS only; NGN is
-// paused on the provider and is never routed here.
+// Amounts: the API speaks integer pesewas. PayMulti charges 15%
+// all-in on what the customer pays (live rate, proven 2026-12-09 —
+// the docs say 13% but PayMulti returns net = 0.85 x charged), so
+// the player is charged a grossed-up total — charge =
+// ceil(requested / 0.85) — and the wallet is later credited exactly
+// the requested amount. GHS only; NGN is paused on the provider and
+// is never routed here.
 module.exports = guard(async (req, res) => {
   if (req.method !== 'POST') return send(res, 405, { error: 'method_not_allowed' });
   const auth = requireAuth(req, res);
@@ -82,7 +84,7 @@ module.exports = guard(async (req, res) => {
     }
   }
   // Gross-up: the player approves the charged total on their phone;
-  // PayMulti takes 13% of it and the wallet is credited exactly the
+  // PayMulti takes 15% of it and the wallet is credited exactly the
   // requested amount. One attempt row per try. Its reference is
   // unique per merchant account and its id doubles as the
   // Idempotency-Key, so a retry of THIS call can never create a

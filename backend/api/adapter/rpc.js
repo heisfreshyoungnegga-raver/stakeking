@@ -979,7 +979,7 @@ const RPC = {
   // live as a second instant rail beside ShinobiPay) ----
   // PayMulti pushes the approval prompt straight to the customer's
   // phone: paymulti_deposit_verify_number is local validation + the
-  // 13% gross-up quote, and paymulti_deposit_create goes to the
+  // 15% gross-up quote, and paymulti_deposit_create goes to the
   // engine, which returns an await_prompt action (or submit_otp when
   // the network asks for a code). The signed webhook credits the
   // wallet, with the deposit-status reconciler as the safety net.
@@ -1014,7 +1014,8 @@ const RPC = {
     const digits = String(c.user.phone || '').replace(/[\s+]/g, '');
     const intl = digits.startsWith('233') ? digits : digits.startsWith('0') ? '233' + digits.slice(1) : digits;
     if (!/^233\d{9}$/.test(intl)) return send(res, 200, { ok: false, error: 'Your account phone number is not a valid Ghana number.', retryAfter: 0, quote: null });
-    // PayMulti charges 13% all-in on what the customer pays, so the
+    // PayMulti charges 15% all-in on what the customer pays (live
+    // rate, proven 2026-12-09 — the docs say 13%), so the
     // player approves a grossed-up total and the wallet is credited
     // exactly the requested amount. No provider call here — the
     // prompt itself is the confirmation (same as ShinobiPay). The

@@ -483,7 +483,7 @@ function DepositSettings() {
       </div>
       <div className="border-t border-border pt-3">
         <p className="text-sm font-semibold">PayMulti deposits</p>
-        <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={pmV} onChange={(x) => setPmOn(x.target.checked)} className="mt-1 size-4 accent-primary" /><span>Accept deposits through PayMultiGateway (13% fee)</span></label>
+        <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={pmV} onChange={(x) => setPmOn(x.target.checked)} className="mt-1 size-4 accent-primary" /><span>Accept deposits through PayMultiGateway (15% fee)</span></label>
         <p className="text-xs text-muted-foreground">When on, Ghanaian players see a PayMulti MoMo tab on the Deposit page (MTN, Telecel, AirtelTigo, G-Money). The tab only appears once the PayMulti secret key is set in the server env — this switch alone never turns it on. Nigerian players never see it. Applies immediately, no deploy needed.</p>
         <Button variant="brand" onClick={savePm}>Save PayMulti setting</Button>
       </div>

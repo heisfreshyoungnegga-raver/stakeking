@@ -91,7 +91,7 @@ function Deposit() {
 
   // ---- PayMulti MoMo (PayMultiGateway) ----
   // Verify-first flow, the only rail: amount + network -> quote
-  // (requested grossed up by the 13% PayMulti fee) -> confirm -> the
+  // (requested grossed up by the 15% PayMulti fee) -> confirm -> the
   // provider pushes the approval prompt to the player's phone -> poll
   // until the webhook (or the status reconciler) credits the wallet.
   // Ghana only — Nigerian players keep their manual Bank Transfer
@@ -117,10 +117,11 @@ function Deposit() {
 
   const pmValue = Number(pmAmount);
   const pmValid = /^\d+(\.\d{1,2})?$/.test(pmAmount) && pmValue >= pmMin && pmValue <= MAX;
-  // PayMulti charges 13% all-in on what the player approves, so the
-  // player pays a grossed-up total and the wallet is credited the
-  // requested amount. Gross-up: total = ceil(requested / 0.87).
-  const pmFee = pmValid ? Math.ceil(pmValue * 100 / 0.87) / 100 - pmValue : 0;
+  // PayMulti charges 15% all-in on what the player approves (live
+  // rate, proven 2026-12-09 — the docs say 13%), so the player pays
+  // a grossed-up total and the wallet is credited the requested
+  // amount. Gross-up: total = ceil(requested / 0.85).
+  const pmFee = pmValid ? Math.ceil(pmValue * 100 / 0.85) / 100 - pmValue : 0;
   const pmNetworkCode = pmNetwork === "mtn" ? "MTN" : pmNetwork === "telecel" ? "TELECEL" : pmNetwork === "airteltigo" ? "AIRTELTIGO" : "GMONEY";
 
   function pmStopPoll() {
@@ -363,7 +364,7 @@ function Deposit() {
             </form>
           </div>)}
           {!profilePending && !isNgn && (<div className="space-y-4">
-            <div className="border-b border-border bg-paper py-4"><div className="flex items-center justify-between gap-2"><h2 className="text-xl font-bold">PayMulti MoMo</h2><span className="text-xs font-semibold text-paper-muted">PayMultiGateway</span></div><p className="mt-1 text-xs text-paper-muted">Pay with MTN, Telecel, AirtelTigo or G-Money and your wallet is credited automatically once confirmed. A 13% fee applies — you approve the total on your phone.</p></div>
+            <div className="border-b border-border bg-paper py-4"><div className="flex items-center justify-between gap-2"><h2 className="text-xl font-bold">PayMulti MoMo</h2><span className="text-xs font-semibold text-paper-muted">PayMultiGateway</span></div><p className="mt-1 text-xs text-paper-muted">Pay with MTN, Telecel, AirtelTigo or G-Money and your wallet is credited automatically once confirmed. A 15% fee applies — you approve the total on your phone.</p></div>
             {pmStatusMsg ? <p role="status" className="bg-paper p-3 text-xs leading-5 text-paper-muted">{pmStatusMsg}</p> : null}
             {paymulti && !paymulti.ready ? (
               <p role="status" className="bg-paper p-3 text-xs leading-5 text-paper-muted">PayMulti deposits are off right now — {paymulti.reason || "the gateway is not configured yet."}</p>

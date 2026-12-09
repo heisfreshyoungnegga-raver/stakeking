@@ -10,7 +10,7 @@ type GhanaMethod = (typeof GHANA_PAYMENT_METHODS_PAYMULTI)[number];
 // as the ShinobiPay ones, but the work happens on the platform
 // backend (the StakeKing engine, reached through its adapter RPCs)
 // instead of this app's old test-mode plumbing. Live is the only
-// mode now: verify-number first (local validation + the 13%
+// mode now: verify-number first (local validation + the 15%
 // gross-up quote), one prompt per confirmation, OTP step when the
 // provider asks, and crediting only ever from the provider webhook
 // on the backend.
