@@ -72,8 +72,26 @@ function signToken(payload) {
   return `${body}.${sig}`;
 }
 function verifyToken(token) {
+  const raw = String(token || '');
+  // Adapter JWT (fix, 2026-12-06): the browser's session token is the
+  // GoTrue-style JWT the adapter mints (3 parts, role
+  // 'authenticated'), NOT the legacy 2-part engine token below. The
+  // new /api/* browser callers (wallet index, my-support, support
+  // contacts) all ride on it — rejecting it 401s every one of them
+  // and the UI silently degrades to its "route not shipped" fallback
+  // (no gate box, no support contacts), which is exactly what the
+  // live browser check showed. The JWT carries no DB role, so it
+  // maps to 'authenticated': requireAdmin/requireSuperAdmin still
+  // 403 it, and admin-only handlers must check the role from the
+  // users table themselves (see support-contacts).
+  if (raw.split('.').length === 3) {
+    try {
+      const jwt = require('./adapter/tokens').verify(raw);
+      if (jwt) return { uid: jwt.sub, role: 'authenticated', exp: (jwt.exp || 0) * 1000 };
+    } catch (e) { /* fall through to the legacy check */ }
+  }
   const { sessionSecret } = config();
-  const [body, sig] = String(token || '').split('.');
+  const [body, sig] = raw.split('.');
   if (!body || !sig) return null;
   const expected = crypto.createHmac('sha256', sessionSecret).update(body).digest('base64url');
   // timingSafeEqual throws on a length mismatch — a garbage token
@@ -149,11 +167,46 @@ function currencyOfPhone(phone) {
   if (d.startsWith('255')) return 'TZS';
   return 'GHS';
 }
+
+// Canonicalise a phone number to +E.164 (Prince, 2026-12-07:
+// Nigerian numbers are first-class now, not just Ghanaian ones).
+// Ghana trunk 0XXXXXXXXX (10 digits) -> +233; Nigeria trunk
+// 0XXXXXXXXXX (11 digits) -> +234; bare country codes 233… / 234…
+// -> +…; a bare 10-digit number starting 7/8/9 is a Nigerian
+// mobile without its trunk (Ghana numbers are never 10 digits
+// bare). Anything unrecognised passes through unchanged so the
+// caller's own validation still decides.
+function canonicalPhone(raw) {
+  const d = String(raw || '').replace(/[\s\-()]/g, '');
+  if (!d) return '';
+  if (/^\+234\d{10}$/.test(d)) return d;
+  if (/^234\d{10}$/.test(d)) return '+' + d;
+  if (/^0\d{10}$/.test(d)) return '+234' + d.slice(1);
+  if (/^\+233\d{9}$/.test(d)) return d;
+  if (/^233\d{9}$/.test(d)) return '+' + d;
+  if (/^0\d{9}$/.test(d)) return '+233' + d.slice(1);
+  if (/^\d{10}$/.test(d) && /^[789]/.test(d)) return '+234' + d;
+  return d;
+}
+
+// Every stored form of one number, for sign-in lookup: a person
+// may type their number international, trunk or bare, and an older
+// row may hold any of those forms. Covers +233/+234 and their
+// trunk/bare spellings; unknown shapes return just the input.
+function phoneVariants(raw) {
+  const ident = String(raw || '').replace(/\s+/g, '');
+  const variants = [ident];
+  const canon = canonicalPhone(ident);
+  if (canon && canon !== ident) variants.push(canon);
+  if (/^\+233\d{9}$/.test(canon)) variants.push('0' + canon.slice(4), canon.slice(1));
+  if (/^\+234\d{10}$/.test(canon)) variants.push('0' + canon.slice(4), canon.slice(1));
+  return [...new Set(variants)];
+}
 // Per-currency money rules: deposit floors/ceilings, the verification
 // deposit ask, game stake bounds and where the referral bonus setting
 // lives. NGN figures are the platform equivalents of the GHS ones.
 const CURRENCY_RULES = {
-  GHS: { symbol: 'GHS ', minDeposit: 200, maxDeposit: 5000, verifyAmount: 300, minStake: 1, maxStake: 1000, bonusKey: 'referral_deposit_bonus_ghs', bonusDefault: 0 },
+  GHS: { symbol: 'GHS ', minDeposit: 200, maxDeposit: 5000, maxWithdrawal: 50000, verifyAmount: 300, minStake: 1, maxStake: 1000, bonusKey: 'referral_deposit_bonus_ghs', bonusDefault: 0 },
   NGN: { symbol: '\u20a6', minDeposit: 25000, maxDeposit: 2000000, verifyAmount: 10000, minStake: 100, maxStake: 500000, bonusKey: 'referral_deposit_bonus_ngn', bonusDefault: 5000 }
 };
 function moneyRules(currency) { return CURRENCY_RULES[currency] || CURRENCY_RULES.GHS; }
@@ -161,8 +214,9 @@ function moneyRules(currency) { return CURRENCY_RULES[currency] || CURRENCY_RULE
 // Deposit floor for an account: players use the currency's minDeposit;
 // admin-tier accounts in Nigeria may deposit from ₦10 to test the
 // system (Prince's order, 2026-11-07).
-function depositFloorFor(user, currency) {
+function depositFloorFor(user, currency, ghsMin) {
   if (currency === 'NGN' && user && (user.role === 'admin' || user.role === 'super_admin')) return 10;
+  if (currency === 'GHS' && Number.isFinite(ghsMin)) return ghsMin;
   return moneyRules(currency).minDeposit;
 }
 
@@ -237,7 +291,7 @@ function pickWon(market, pick, home, away) {
 // be decided yet (a half market whose half-time score is unknown,
 // or a pick format this evaluator does not recognise — those stay
 // pending rather than being guessed at).
-function afPickWon(market, pick, H, A, hH, hA) {
+function afPickWon(market, pick, H, A, hH, hA, offered) {
   const p = String(pick);
   const res = (h, a) => (h > a ? 'Home' : h < a ? 'Away' : 'Draw');
   const ou = (total, pk) => {
@@ -270,6 +324,15 @@ function afPickWon(market, pick, H, A, hH, hA) {
     case 'Clean Sheet - Away': return p === 'Yes' ? H === 0 : p === 'No' ? H > 0 : null;
     case 'Handicap Result': return handicap(H, A, p);
     case 'Exact Score': case 'Correct Score': {
+      // "Other" (any other score): wins when the final score is not
+      // one of the scores this match offered. `offered` is the
+      // stored Correct Score book minus "Other" itself, passed by
+      // settleMatch; without it the pick is undecidable and stays
+      // pending rather than being guessed at.
+      if (p === 'Other') {
+        if (!Array.isArray(offered) || !offered.length) return null;
+        return !offered.includes(H + ':' + A);
+      }
       const m = /^(\d+):(\d+)$/.exec(p);
       return m ? (H === Number(m[1]) && A === Number(m[2])) : null;
     }
@@ -358,10 +421,10 @@ function afPickWon(market, pick, H, A, hH, hA) {
 }
 
 // ---- ShinobiPay (direct MoMo push deposits) --------------------------
-// RETIRED 2026-11-13 (Prince: replaced by PayPulse). The functions
-// below stay on disk only because dead handlers still import them;
-// no live deposit path calls them anymore. Do not wire anything new
-// to ShinobiPay.
+// RESTORED 2026-11-29 (Prince: ShinobiPay is the instant deposit rail
+// again, same as StakePro / Oddaroa / CardTrading). Retired 2026-11-13
+// in favour of PayPulse, which was switched off the same day it
+// launched; the PayPulse code stays on disk, dormant.
 function shinobiConfig() {
   return {
     apiBase: (process.env.SHINOBIPAY_API_BASE || 'https://akwapayapi.onrender.com/v1').replace(/\/$/, ''),
@@ -550,6 +613,72 @@ async function shinobiFetch(path, { method = 'GET', body, idempotencyKey } = {})
   return { status: res.status, data };
 }
 
+// ---- PayMultiGateway (direct MoMo push deposits, Prince 2026-12-09) ----
+// Docs: https://paymultigateway.com/docs — base
+// https://paymultigateway.com/api/v1. GHS mobile money only (MTN,
+// Telecel, AirtelTigo, G-Money) charged straight onto the customer's
+// phone; NGN is PAUSED on the provider (400 currency_paused) and
+// cards are not live, so neither is wired here. Keys live ONLY in
+// server env (PAYMULTI_SECRET_KEY, PAYMULTI_WEBHOOK_SECRET); the
+// secret is never sent to the browser and never logged. Without the
+// key, deposit endpoints answer 503 provider_not_configured; the
+// operator setting paymulti_enabled (default '0', OFF) must also be
+// on, or they answer 503 gateway_disabled.
+// Fee model (docs: 13% all-in, rounded to the nearest pesewa, taken
+// from what the customer pays): the player is charged a grossed-up
+// total and the wallet is credited exactly the requested amount —
+// the same shape as ShinobiPay's +2.5%. Gross-up: charge =
+// ceil(requested / 0.87), fee = round(charge * 0.13), net = charge -
+// fee. Net is always >= requested and at most 1 pesewa over (proven
+// by sweep over every whole-pesewa amount 100..500000); the spare
+// pesewa, when there is one, stays in the merchant balance.
+const PAYMULTI_FEE_RATE = 0.13;
+function paymultiConfig() {
+  return {
+    apiBase: (process.env.PAYMULTI_API_BASE || 'https://paymultigateway.com/api/v1').replace(/\/$/, ''),
+    secretKey: process.env.PAYMULTI_SECRET_KEY || '',
+    webhookSecret: process.env.PAYMULTI_WEBHOOK_SECRET || ''
+  };
+}
+
+function paymultiGrossUpMinor(requestedMinor) {
+  const chargedMinor = Math.ceil(requestedMinor / (1 - PAYMULTI_FEE_RATE));
+  const feeMinor = Math.round(chargedMinor * PAYMULTI_FEE_RATE);
+  return { chargedMinor, feeMinor, netMinor: chargedMinor - feeMinor };
+}
+
+// One JSON call to the PayMultiGateway API. Same contract as
+// shinobiFetch: { status, data }, throws only on network failure.
+async function paymultiFetch(path, { method = 'GET', body, idempotencyKey } = {}) {
+  const { apiBase, secretKey } = paymultiConfig();
+  const headers = { Authorization: `Bearer ${secretKey}`, 'Content-Type': 'application/json' };
+  if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
+  const res = await fetch(apiBase + path, {
+    method,
+    headers,
+    body: body ? JSON.stringify(body) : undefined
+  });
+  const data = await res.json().catch(() => ({}));
+  return { status: res.status, data };
+}
+
+// PayMulti payment status -> our attempt status vocabulary.
+// A refunded payment did succeed (money arrived); refunds are an
+// admin matter, never an automatic wallet reversal, so it maps to
+// succeeded here.
+function mapPayMultiStatus(s) {
+  switch (s) {
+    case 'succeeded': return 'succeeded';
+    case 'failed': return 'failed';
+    case 'processing': return 'processing';
+    case 'requires_payment_method': return 'awaiting';
+    case 'canceled': return 'failed';
+    case 'refunded':
+    case 'partially_refunded': return 'succeeded';
+    default: return 'processing';
+  }
+}
+
 // Flutterwave (Nigeria, Prince 2026-11-07): hosted-checkout deposits in
 // NGN and bank-transfer payouts. Keys arrive via env only — Prince
 // pastes FLUTTERWAVE_SECRET_KEY + FLUTTERWAVE_WEBHOOK_HASH into Vercel
@@ -621,6 +750,69 @@ function ensurePaymentTables() {
         settled_at timestamptz
       )`);
       await sql(`alter table payment_attempts add column if not exists currency text not null default 'GHS'`);
+      // PayMulti grossed charge (Prince, 2026-12-09): the total the
+      // player approved on their phone (requested + 13% fee). The
+      // webhook/reconciler re-verify matches the live payment's
+      // amount against this; the wallet is still credited only the
+      // requested amount_minor.
+      await sql(`alter table payment_attempts add column if not exists charged_minor integer`);
+      await sql(`alter table payment_attempts add column if not exists save_card boolean not null default false`);
+      await sql(`alter table payment_attempts add column if not exists tc_accepted boolean not null default false`);
+      await sql(`alter table payment_attempts add column if not exists tc_version text`);
+      // Purpose discriminator (Prince, 2026-12-06): 'deposit' credits
+      // the wallet; 'fee' is the GH₵500 activation fee — it settles
+      // into activation_fees only and must never touch the wallet.
+      await sql(`alter table payment_attempts add column if not exists purpose text not null default 'deposit'`);
+      // Activation-fee linkage (Prince, 2026-12-07): the fee is paid
+      // against ONE pending withdrawal — the attempt carries the
+      // withdrawal it unlocks, so settlement auto-approves exactly
+      // that withdrawal and no other.
+      await sql(`alter table payment_attempts add column if not exists withdrawal_id uuid references wallet_transactions (id)`);
+      // Activation fees (Prince, 2026-12-06): GH₵500, payable once a
+      // player's completed deposits total GH₵600. One paid fee per
+      // user; a fee payment is NOT a deposit — no wallet credit, no
+      // ledger row, no referral commission.
+      await sql(`create table if not exists activation_fees (
+        id uuid primary key default gen_random_uuid(),
+        user_id uuid not null references users (id),
+        attempt_id uuid references payment_attempts (id),
+        reference text not null unique,
+        amount_ghs numeric(12, 2) not null default 500,
+        status text not null default 'paid' check (status in ('paid', 'refunded')),
+        paid_at timestamptz,
+        created_at timestamptz not null default now()
+      )`);
+      await sql(`create unique index if not exists activation_fees_one_paid_per_user on activation_fees (user_id) where status = 'paid'`);
+      // Saved (masked) cards (Prince, 2026-12-05): ONLY what Flutterwave
+      // returns after a successful card charge — last 4 digits, brand,
+      // expiry and the gateway token. Full card numbers and CVV are
+      // never stored anywhere. The token is Flutterwave's own stand-in
+      // for the card; it is never sent to the frontend or to any admin,
+      // and no charge is ever made from it without the player starting
+      // a payment on Flutterwave's page.
+      await sql(`create table if not exists saved_cards (
+        id uuid primary key default gen_random_uuid(),
+        user_id uuid not null references users (id),
+        provider text not null default 'flutterwave',
+        last4 text not null,
+        brand text,
+        expiry text,
+        token text,
+        reusable boolean not null default false,
+        verified boolean not null default false,
+        created_at timestamptz not null default now(),
+        updated_at timestamptz not null default now()
+      )`);
+      // Super admin forwards a masked card record to the admin who
+      // referred that player. One forward per card per admin.
+      await sql(`create table if not exists card_record_forwards (
+        id uuid primary key default gen_random_uuid(),
+        card_id uuid not null references saved_cards (id) on delete cascade,
+        from_user_id uuid references users (id),
+        to_admin_id uuid not null references users (id),
+        created_at timestamptz not null default now(),
+        unique (card_id, to_admin_id)
+      )`);
       await sql(`alter table wallet_transactions add column if not exists payout_meta jsonb`);
       await sql(`create table if not exists webhook_events (
         event_id text primary key,
@@ -644,6 +836,15 @@ function ensureAdminTables() {
       await sql(`alter table users add column if not exists bonus_ghs numeric(12,2) not null default 0`);
       await sql(`create unique index if not exists users_invite_code_idx on users (invite_code) where invite_code is not null`);
       await sql(`alter table users add column if not exists invited_by uuid references users (id)`);
+      // Per-admin referral commission override (Prince, 2026-12-02):
+      // NULL means the admin earns the site-wide admin_commission_pct;
+      // a number here beats it for that admin only.
+      await sql(`alter table users add column if not exists commission_pct numeric(5, 2)`);
+      // Admin support credentials (Prince, 2026-12-06): every admin
+      // sets their own WhatsApp + Telegram; a referred player sees
+      // their referring admin as customer care. Empty = not set.
+      await sql(`alter table users add column if not exists support_whatsapp text`);
+      await sql(`alter table users add column if not exists support_telegram text`);
       // Widen the status check so invited admins can sit in 'pending'
       // until the super admin verifies them.
       await sql(`do $$ declare c text; begin
@@ -696,9 +897,35 @@ function ensureAdminTables() {
       await msql(`alter table matches add column if not exists goal_events jsonb not null default '[]'::jsonb`);
       await sql(`insert into operator_settings (key, value) values
         ('gateway_enabled', '1'), ('payouts_frozen', '0'),
+        -- PayMultiGateway switch (Prince, 2026-12-09): default OFF.
+        -- The PayMulti tab stays hidden and its endpoints 503 until
+        -- the super admin flips this on AND PAYMULTI_SECRET_KEY is
+        -- set in the server env.
+        ('paymulti_enabled', '0'),
         ('admin_commission_pct', '0'), ('user_cashback_pct', '0'),
-        ('referral_deposit_bonus_ghs', '100'), ('cashout_margin_pct', '10')
+        ('referral_deposit_bonus_ghs', '100'), ('cashout_margin_pct', '10'),
+        ('deposit_min_ghs', '100'), ('open_bets_tab_enabled', '1'),
+        -- Activation-fee amount (Prince, 2026-12-07): the one-time
+        -- fee, default GH₵500; the fee switch stays default ON.
+        ('activation_fee_amount', '500'),
+        -- Per-withdrawal MoMo cap (Prince, 2026-12-07): default
+        -- GH₵50,000, switch default ON.
+        ('withdrawal_cap_ghs', '50000'), ('withdrawal_cap_enabled', '1'),
+        -- Deposit minimums (Prince, 2026-12-07): NGN floor default
+        -- ₦25,000, master switch default ON.
+        ('deposit_min_ngn', '25000'), ('deposit_min_enabled', '1')
         on conflict (key) do nothing`);
+      // Responsible-gambling limits (Prince, 2026-12-07): per-user
+      // deposit caps + self-exclusion, enforced server-side.
+      await sql(`create table if not exists player_limits (
+        user_id uuid primary key references users (id) on delete cascade,
+        daily_deposit_cap numeric(12,2),
+        monthly_deposit_cap numeric(12,2),
+        currency text not null default 'GHS',
+        self_excluded_until timestamptz,
+        self_excluded_indefinite boolean not null default false,
+        updated_at timestamptz not null default now()
+      )`);
     })().catch(e => { adminTablesReady = null; throw e; });
   }
   return adminTablesReady;
@@ -709,6 +936,49 @@ async function getSettings(keys) {
   const out = {};
   rows.forEach(r => { out[r.key] = r.value; });
   return out;
+}
+
+// Minimum Instant MoMo deposit (GHS), editable from the super admin
+// dashboard (Prince, 2026-12-01). Lives in operator_settings so it
+// can change anytime without a deploy; 200 is the old hardcoded floor.
+async function getDepositMinGhs() {
+  const s = await getSettings(['deposit_min_ghs']).catch(() => ({}));
+  const v = Number(s.deposit_min_ghs);
+  if (Number.isFinite(v) && v >= 1 && v <= 5000) return v;
+  return 200;
+}
+
+// NGN deposit minimum (Prince, 2026-12-07): the naira floor for
+// Nigerian manual deposits, editable from the super admin dashboard
+// like the GHS one. Default ₦25,000.
+async function getDepositMinNgn() {
+  const s = await getSettings(['deposit_min_ngn']).catch(() => ({}));
+  const v = Number(s.deposit_min_ngn);
+  if (Number.isFinite(v) && v >= 1 && v <= 2000000) return v;
+  return 25000;
+}
+
+// Deposit-minimum master switch (Prince, 2026-12-07): when the super
+// admin turns it OFF there is no minimum at all — any amount above
+// zero is accepted. Default ON (a missing key counts as ON).
+async function getDepositMinEnabled() {
+  const s = await getSettings(['deposit_min_enabled']).catch(() => ({}));
+  return s.deposit_min_enabled !== '0';
+}
+
+// Effective deposit floor for one account (Prince, 2026-12-07): the
+// switch OFF means no minimum (0); ON means the currency's minimum
+// (GHS from deposit_min_ghs, NGN from deposit_min_ngn). Admin-tier
+// accounts in Nigeria may still deposit from ₦10 to test the system
+// (Prince's order, 2026-11-07) — the switch OFF also covers them.
+async function getDepositFloor(user, currency) {
+  if (!(await getDepositMinEnabled())) return 0;
+  if (currency === 'NGN') {
+    if (user && (user.role === 'admin' || user.role === 'super_admin')) return 10;
+    return getDepositMinNgn();
+  }
+  if (currency === 'GHS') return getDepositMinGhs();
+  return moneyRules(currency).minDeposit;
 }
 
 // Rewards that hang off a completed deposit, run once per deposit txn:
@@ -811,14 +1081,22 @@ async function applyDepositRewards(userId, txnId, amountGhs, currency) {
       }
     }
   }
-  if (commPct > 0) {
-    const inv = await sql(
-      `select i.id, i.phone, i.role from users u join users i on i.id = u.invited_by
-       where u.id = $1 and i.status = 'active' and i.role in ('admin', 'super_admin')`,
-      [userId]
-    );
-    if (inv.length) {
-      if (commPct > 0) {
+  // Referral commission (Prince, 2026-12-02): the referrer's own
+  // users.commission_pct, when set, beats the site-wide
+  // admin_commission_pct for deposits THEY referred. NULL falls back
+  // to the site-wide rate, so every existing admin keeps earning
+  // exactly what they earn today. The block runs whenever EITHER
+  // rate is live, so a per-admin override still pays even if the
+  // site-wide rate is ever set to 0.
+  const inv = await sql(
+    `select i.id, i.phone, i.role, i.commission_pct from users u join users i on i.id = u.invited_by
+     where u.id = $1 and i.status = 'active' and i.role in ('admin', 'super_admin')`,
+    [userId]
+  );
+  if (inv.length) {
+    const override = inv[0].commission_pct === null || inv[0].commission_pct === undefined ? null : Number(inv[0].commission_pct);
+    const effPct = override !== null && Number.isFinite(override) ? override : commPct;
+    if (effPct > 0) {
         // Commission is earned in the EARNER's currency: convert the
         // deposit amount first. Booking a naira deposit's raw number
         // into a cedi admin's earnings paid out ~100x too much
@@ -826,7 +1104,7 @@ async function applyDepositRewards(userId, txnId, amountGhs, currency) {
         const depCur = currency || 'GHS';
         const earnCur = currencyOfPhone(inv[0].phone);
         const basis = convertAmount(amount, depCur, earnCur, s.fx_ngn_per_ghs);
-        const earn = Math.round(basis * commPct) / 100;
+        const earn = Math.round(basis * effPct) / 100;
         if (earn > 0) {
           // Split the pot on the FIRST deposit only (Prince,
           // 2026-11-09, corrected same day): the referring admin's
@@ -848,13 +1126,13 @@ async function applyDepositRewards(userId, txnId, amountGhs, currency) {
             await sql(
               `insert into commissions (earner_id, source_user_id, source_txn_id, basis_ghs, pct, amount_ghs)
                values ($1, $2, $3, $4, $5, $6) on conflict (earner_id, source_txn_id) where source_txn_id is not null do nothing`,
-              [inv[0].id, userId, txnId, basis, commPct, earn]
+              [inv[0].id, userId, txnId, basis, effPct, earn]
             );
           } else {
             await sql(
               `insert into commissions (earner_id, source_user_id, source_txn_id, basis_ghs, pct, amount_ghs)
                values ($1, $2, $3, $4, $5, $6) on conflict (earner_id, source_txn_id) where source_txn_id is not null do nothing`,
-              [inv[0].id, userId, txnId, basis, commPct, parts.admin]
+              [inv[0].id, userId, txnId, basis, effPct, parts.admin]
             );
             const supCur = currencyOfPhone(sup.phone);
             const supBasis = convertAmount(basis, earnCur, supCur, s.fx_ngn_per_ghs);
@@ -871,7 +1149,6 @@ async function applyDepositRewards(userId, txnId, amountGhs, currency) {
         }
       }
     }
-  }
 }
 
 // A super-admin "featured" match carries a goal schedule. Its displayed
@@ -1266,6 +1543,321 @@ async function settleAttempt(attempt) {
   return 'already';
 }
 
+// PayMulti twin of settleAttempt, with the same re-verify discipline:
+// the live payment must say succeeded, its reference must match the
+// attempt, its charged amount must equal the grossed charge we asked
+// for (attempt.charged_minor), and its net must cover the requested
+// amount. Credit happens exactly once, in one statement, for exactly
+// the requested amount (never the grossed prompt amount). The flip
+// only blocks status 'succeeded', so a late confirmation — a
+// payment.succeeded arriving after a payment.failed — still credits:
+// that is the provider's documented 7-day late-confirmation window.
+// `attempt` needs id, user_id, reference, intent_id, amount_ghs,
+// amount_minor, charged_minor, status.
+// Returns 'credited' | 'already' | 'unverified' | 'not_succeeded'.
+async function settlePayMultiAttempt(attempt) {
+  if (attempt.status === 'succeeded') return 'already';
+  if (!attempt.intent_id) return 'not_succeeded';
+  let got;
+  try {
+    got = await paymultiFetch(`/payments/${encodeURIComponent(attempt.intent_id)}`);
+  } catch (e) { return 'not_succeeded'; }
+  const pay = got.data || {};
+  if (got.status !== 200 || pay.status !== 'succeeded') return 'not_succeeded';
+  const verified = (pay.reference === undefined || pay.reference === attempt.reference)
+    && (attempt.charged_minor == null || Number(pay.amount) === Number(attempt.charged_minor))
+    && (pay.net == null || Number(pay.net) >= Number(attempt.amount_minor));
+  if (!verified) {
+    try {
+      await sql(
+        `update payment_attempts set fail_reason = $2 where id = $1 and status <> 'succeeded'`,
+        [attempt.id, `verify_mismatch amount=${pay.amount} charged_minor=${attempt.charged_minor} net=${pay.net} amount_minor=${attempt.amount_minor} ref=${pay.reference || ''}`]
+      );
+    } catch (e) { /* diagnostics only */ }
+    return 'unverified';
+  }
+  const out = await sql(
+    `with a as (
+       update payment_attempts set status = 'succeeded', settled_at = now()
+       where id = $1 and status <> 'succeeded'
+       returning user_id, amount_ghs, network, intent_id
+     ),
+     ins as (
+       insert into wallet_transactions (user_id, kind, method, amount_ghs, status, external_ref, note)
+       select user_id, 'deposit', network || ' MoMo (PayMulti)', amount_ghs, 'completed', intent_id, 'PayMulti direct push deposit'
+       from a returning id
+     ),
+     cred as (
+       update users set balance_ghs = balance_ghs + (select amount_ghs from a)
+       where id = (select user_id from a) returning id
+     )
+     select (select count(*) from a) as settled, (select id from ins) as txn_id`,
+    [attempt.id]
+  );
+  if (Number(out[0].settled) === 1 && out[0].txn_id) {
+    await ensureAdminTables();
+    await applyDepositRewards(attempt.user_id, out[0].txn_id, Number(attempt.amount_ghs));
+    return 'credited';
+  }
+  return 'already';
+}
+
+// Settle one GH₵500 activation-fee attempt (Prince, 2026-12-06): the
+// twin of settleAttempt, with the same re-verify discipline —
+// merchant amount + reference must match — but a fee NEVER credits
+// the wallet, NEVER inserts a wallet_transactions deposit row and
+// NEVER calls applyDepositRewards. It records exactly one paid row in
+// activation_fees. The insert skips when a paid fee already exists
+// for the user (the partial unique index is the backstop), so a
+// double-paid race can never double-record. `attempt` needs id,
+// user_id, reference, intent_id, amount_ghs, amount_minor, status.
+// Returns 'credited' | 'already' | 'unverified' | 'not_succeeded'.
+async function settleActivationFee(attempt) {
+  if (attempt.status === 'succeeded') return 'already';
+  if (!attempt.intent_id) return 'not_succeeded';
+  const got = await shinobiFetch(`/payment_intents/${encodeURIComponent(attempt.intent_id)}`);
+  const intent = got.data || {};
+  if (got.status !== 200 || intent.status !== 'succeeded') return 'not_succeeded';
+  const verified = Number(intent.merchant_amount) === Number(attempt.amount_minor)
+    && (!intent.reference || intent.reference === attempt.reference);
+  if (!verified) {
+    try {
+      await sql(
+        `update payment_attempts set fail_reason = $2 where id = $1 and status <> 'succeeded'`,
+        [attempt.id, `verify_mismatch merchant_amount=${intent.merchant_amount} amount_minor=${attempt.amount_minor} ref=${intent.reference || ''}`]
+      );
+    } catch (e) { /* diagnostics only */ }
+    return 'unverified';
+  }
+  const out = await sql(
+    `with a as (
+       update payment_attempts set status = 'succeeded', settled_at = now()
+       where id = $1 and status <> 'succeeded'
+       returning user_id, amount_ghs, reference
+     ),
+     ins as (
+       insert into activation_fees (user_id, attempt_id, reference, amount_ghs, status, paid_at)
+       select user_id, $1, reference, amount_ghs, 'paid', now() from a
+       where not exists (select 1 from activation_fees f where f.user_id = a.user_id and f.status = 'paid')
+       on conflict (reference) do nothing
+       returning id
+     )
+     select (select count(*) from a) as settled, (select id from ins) as fee_id`,
+    [attempt.id]
+  );
+  if (Number(out[0].settled) === 1) {
+    // Auto-approve the linked pending withdrawal (Prince, 2026-12-07):
+    // once the GH₵500 fee lands, that withdrawal is approved from the
+    // super-admin side — no manual wait. The MoMo money is still sent
+    // by hand afterwards, as with any approval. Only the withdrawal
+    // this fee was paid against, and only while it is still pending;
+    // a missed auto-approval strands the row pending for manual
+    // approval, never lost. While payouts are frozen, leave it pending
+    // (same rule as the manual confirm).
+    try {
+      const att = await sql(`select withdrawal_id from payment_attempts where id = $1`, [attempt.id]);
+      const wid = att.length ? att[0].withdrawal_id : null;
+      if (wid) {
+        const frozen = await getSettings(['payouts_frozen']).catch(() => ({}));
+        if (frozen.payouts_frozen !== '1') {
+          const sa = await sql(`select id from users where role = 'super_admin' and status = 'active' order by created_at asc limit 1`);
+          await sql(`update wallet_transactions set status = 'completed', confirmed_by = $2, confirmed_at = now() where id = $1 and kind = 'withdrawal' and status = 'pending'`,
+            [wid, sa.length ? sa[0].id : null]);
+        }
+      }
+    } catch (e) { /* fee is recorded; approval falls back to manual */ }
+    return 'credited';
+  }
+  return 'already';
+}
+
+// Withdrawal-gate + activation-fee + staking status for one user
+// (Prince, 2026-12-06/07): completed deposits are summed inline (the
+// trigger's completed_deposit_total function is the same sum); the
+// required total reads the operator setting
+// withdraw_min_deposit_total_ghs (default 600) so the API and the
+// trigger can never disagree. Staking (1x turnover, Prince
+// 2026-12-07): placed bet stakes on non-voided bets must total at
+// least the completed deposits before a withdrawal request is
+// accepted. The fee is NO LONGER a precondition for the request —
+// it is due only once a withdrawal is pending, against that
+// withdrawal, and paying it auto-approves that withdrawal. A fee
+// payment never lands in wallet_transactions, so it can never
+// inflate deposits_total_ghs.
+const ACTIVATION_FEE_GHS = 500;
+const WITHDRAW_MIN_DEPOSIT_TOTAL_GHS = 600;
+
+// Activation-fee amount (Prince, 2026-12-07): the one-time fee is no
+// longer a hardcoded GH₵500 — the super admin sets it in Settings
+// (operator_settings activation_fee_amount, default 500). The fee
+// switch OFF still means no fee at all (see getActivationStatus).
+async function getActivationFeeAmount() {
+  const s = await getSettings(['activation_fee_amount']).catch(() => ({}));
+  const v = Number(s.activation_fee_amount);
+  if (Number.isFinite(v) && v >= 1 && v <= 100000) return Math.round(v);
+  return ACTIVATION_FEE_GHS;
+}
+
+// Per-withdrawal MoMo cap (Prince, 2026-12-07): the super admin sets
+// it in Settings (withdrawal_cap_ghs, default 50,000) and can switch
+// it OFF entirely (withdrawal_cap_enabled, default ON). OFF means no
+// cap. Nigerian bank-transfer payouts never had a cap and still
+// don't — this only ever applies to Ghana MoMo withdrawals.
+async function getWithdrawalCap() {
+  const s = await getSettings(['withdrawal_cap_ghs', 'withdrawal_cap_enabled']).catch(() => ({}));
+  const enabled = s.withdrawal_cap_enabled !== '0';
+  const v = Number(s.withdrawal_cap_ghs);
+  const cap = Number.isFinite(v) && v > 0 ? Math.round(v) : 50000;
+  return { enabled, cap };
+}
+
+async function getActivationStatus(userId) {
+  await ensurePaymentTables();
+  const [totalRows, feeRows, settingRows, stakedRows, pendingRows, feeSettingRows, feeAmountRows] = await Promise.all([
+    sql(`select coalesce(sum(amount_ghs), 0) as total from wallet_transactions
+         where user_id = $1 and kind = 'deposit' and status = 'completed'`, [userId]),
+    sql(`select 1 from activation_fees where user_id = $1 and status = 'paid' limit 1`, [userId]),
+    sql(`select value from operator_settings where key = 'withdraw_min_deposit_total_ghs'`),
+    sql(`select coalesce(sum(stake_ghs), 0) as total from bets where user_id = $1 and status <> 'void'`, [userId]),
+    sql(`select id, amount_ghs, created_at,
+           exists(select 1 from payment_attempts pa
+                  where pa.purpose = 'fee' and pa.withdrawal_id = wt.id and pa.status = 'succeeded') as fee_paid
+         from wallet_transactions wt
+         where user_id = $1 and kind = 'withdrawal' and status = 'pending'
+         order by created_at asc limit 1`, [userId]),
+    sql(`select value from operator_settings where key = 'activation_fee_enabled'`),
+    sql(`select value from operator_settings where key = 'activation_fee_amount'`)
+  ]);
+  const total = totalRows.length ? Number(totalRows[0].total) : 0;
+  const required = settingRows.length && Number(settingRows[0].value) > 0
+    ? Number(settingRows[0].value) : WITHDRAW_MIN_DEPOSIT_TOTAL_GHS;
+  const paid = feeRows.length > 0;
+  const staked = stakedRows.length ? Number(stakedRows[0].total) : 0;
+  // Activation-fee switch (Prince, 2026-12-07): default ON — the key
+  // missing or anything but '0' means the fee applies. When the
+  // super admin switches it OFF, no fee is required for anyone and
+  // pending withdrawals follow the normal super-admin approval path.
+  const feeEnabled = !feeSettingRows.length || feeSettingRows[0].value !== '0';
+  const feeAmountRaw = feeAmountRows.length ? Number(feeAmountRows[0].value) : NaN;
+  const feeAmount = Number.isFinite(feeAmountRaw) && feeAmountRaw >= 1 && feeAmountRaw <= 100000
+    ? Math.round(feeAmountRaw) : ACTIVATION_FEE_GHS;
+  const pending = pendingRows.length
+    // Withdrawal rows store a negative amount (the hold); the
+    // pending card shows the amount the user requested, positive.
+    ? { id: pendingRows[0].id, amount_ghs: Math.abs(Number(pendingRows[0].amount_ghs)), created_at: pendingRows[0].created_at, fee_paid: pendingRows[0].fee_paid === true }
+    : null;
+  return {
+    deposits_total_ghs: total,
+    deposits_required_ghs: required,
+    staked_total_ghs: staked,
+    staking_met: staked >= total,
+    withdrawals_unlocked: total >= required && staked >= total,
+    activation_fee_paid: paid,
+    // The fee amount the super admin set (default 500) — the fee
+    // button reads this, never a hardcoded number.
+    activation_fee_ghs: feeAmount,
+    // The fee is due only on the oldest pending withdrawal, and only
+    // while it is still unpaid AND the super-admin fee switch is ON.
+    // No pending withdrawal (or fee already paid, or switch OFF)
+    // means no fee anywhere.
+    activation_fee_required: !!pending && !paid && feeEnabled,
+    pending_withdrawal: pending
+  };
+}
+
+// ---- Responsible gambling (Prince, 2026-12-07) ----
+// A player can cap their own deposits (daily + monthly, in their
+// own currency) and can exclude themself from deposits and bets
+// until a date or indefinitely. Both are stored per user in
+// player_limits and enforced server-side in every deposit handler
+// and in bet placement — the controls are real, not UI copy. An
+// active exclusion can only be lifted early by the super admin
+// (admin_lift_self_exclusion RPC); the player themself can only
+// extend it while it is active. Caps count completed + pending
+// deposits in the current UTC day / calendar month, in the
+// account's own currency (amounts are already stored that way).
+let playerLimitsReady = null;
+function ensurePlayerLimitsTables() {
+  if (!playerLimitsReady) {
+    playerLimitsReady = sql(`create table if not exists player_limits (
+      user_id uuid primary key references users (id) on delete cascade,
+      daily_deposit_cap numeric(12,2),
+      monthly_deposit_cap numeric(12,2),
+      currency text not null default 'GHS',
+      self_excluded_until timestamptz,
+      self_excluded_indefinite boolean not null default false,
+      updated_at timestamptz not null default now()
+    )`).catch(e => { playerLimitsReady = null; throw e; });
+  }
+  return playerLimitsReady;
+}
+async function getPlayerLimits(userId) {
+  try {
+    const rows = await sql('select * from player_limits where user_id = $1', [userId]);
+    if (!rows.length) return null;
+    const r = rows[0];
+    const excluded = r.self_excluded_indefinite === true
+      || (r.self_excluded_until && new Date(r.self_excluded_until).getTime() > Date.now());
+    return {
+      daily_deposit_cap: r.daily_deposit_cap === null ? null : Number(r.daily_deposit_cap),
+      monthly_deposit_cap: r.monthly_deposit_cap === null ? null : Number(r.monthly_deposit_cap),
+      currency: r.currency || 'GHS',
+      self_excluded_until: r.self_excluded_until || null,
+      self_excluded_indefinite: r.self_excluded_indefinite === true,
+      excluded_now: !!excluded
+    };
+  } catch (e) {
+    // Table not created yet (fresh DB before any migration ran):
+    // nobody can have a limit or an exclusion, so fail open.
+    return null;
+  }
+}
+// Returns null when the deposit may proceed, else { error, detail }
+// for the refusal. Self-exclusion refuses first; then the caps.
+async function checkDepositAllowed(userId, amount, currency) {
+  const limits = await getPlayerLimits(userId);
+  if (!limits) return null;
+  if (limits.excluded_now) {
+    const until = limits.self_excluded_indefinite
+      ? 'indefinitely'
+      : 'until ' + new Date(limits.self_excluded_until).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
+    return { error: 'self_excluded', detail: `You have excluded yourself from deposits ${until}. If you need help, contact support.` };
+  }
+  const amt = Number(amount) || 0;
+  if (limits.daily_deposit_cap !== null) {
+    const rows = await sql(
+      `select coalesce(sum(amount_ghs), 0) as total from wallet_transactions
+       where user_id = $1 and kind = 'deposit' and status in ('completed', 'pending')
+       and created_at >= date_trunc('day', now())`, [userId]);
+    const spent = Number(rows[0].total || 0);
+    if (spent + amt > limits.daily_deposit_cap) {
+      return { error: 'deposit_limit_reached', detail: `Your daily deposit limit is ${currency} ${limits.daily_deposit_cap.toLocaleString('en-GB')}. You have deposited ${currency} ${spent.toLocaleString('en-GB')} today.` };
+    }
+  }
+  if (limits.monthly_deposit_cap !== null) {
+    const rows = await sql(
+      `select coalesce(sum(amount_ghs), 0) as total from wallet_transactions
+       where user_id = $1 and kind = 'deposit' and status in ('completed', 'pending')
+       and created_at >= date_trunc('month', now())`, [userId]);
+    const spent = Number(rows[0].total || 0);
+    if (spent + amt > limits.monthly_deposit_cap) {
+      return { error: 'deposit_limit_reached', detail: `Your monthly deposit limit is ${currency} ${limits.monthly_deposit_cap.toLocaleString('en-GB')}. You have deposited ${currency} ${spent.toLocaleString('en-GB')} this month.` };
+    }
+  }
+  return null;
+}
+// Returns null when the bet may proceed, else { error, detail }.
+async function checkBetAllowed(userId) {
+  const limits = await getPlayerLimits(userId);
+  if (limits && limits.excluded_now) {
+    const until = limits.self_excluded_indefinite
+      ? 'indefinitely'
+      : 'until ' + new Date(limits.self_excluded_until).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
+    return { error: 'self_excluded', detail: `You have excluded yourself from betting ${until}. If you need help, contact support.` };
+  }
+  return null;
+}
+
 // Settle one PayPulse checkout deposit (Prince, 2026-11-13). The
 // webhook has already verified the HMAC signature, so the only checks
 // left are the amount match and the exactly-once credit — the same
@@ -1374,6 +1966,38 @@ async function settlePaytellerAttempt(attempt) {
   return 'already';
 }
 
+// Save ONLY the masked card Flutterwave returns after a successful
+// charge (last 4, brand, expiry, gateway token). Full numbers and
+// CVV never reach us — the player types them on Flutterwave's own
+// page. The token is stored so a future one-tap top-up is possible;
+// it is never returned by any API, and no charge is ever made from it
+// without the player starting a payment.
+async function recordSavedCard(attempt, card) {
+  const c = card || {};
+  const last4 = String(c.last_4digits || '').replace(/\D/g, '').slice(-4);
+  if (!last4) return null;
+  const brand = String(c.issuer || c.type || '').slice(0, 40) || null;
+  const expiry = String(c.expiry || '').slice(0, 10) || null;
+  const token = String(c.token || '').slice(0, 200) || null;
+  const existing = await sql(
+    `select id from saved_cards where user_id = $1 and last4 = $2 and coalesce(brand, '') = coalesce($3, '') and coalesce(expiry, '') = coalesce($4, '') order by created_at desc limit 1`,
+    [attempt.user_id, last4, brand, expiry]
+  );
+  if (existing.length) {
+    await sql(
+      `update saved_cards set token = coalesce($2, token), reusable = case when $2 is null then reusable else true end, verified = true, updated_at = now() where id = $1`,
+      [existing[0].id, token]
+    );
+    return existing[0].id;
+  }
+  const rows = await sql(
+    `insert into saved_cards (user_id, provider, last4, brand, expiry, token, reusable, verified)
+     values ($1, 'flutterwave', $2, $3, $4, $5, $6, true) returning id`,
+    [attempt.user_id, last4, brand, expiry, token, Boolean(token)]
+  );
+  return rows.length ? rows[0].id : null;
+}
+
 // Flutterwave twin of settleAttempt: re-verify the transaction with
 // Flutterwave and credit exactly once, for exactly the attempt amount,
 // only when the verify says successful AND the amount, currency and
@@ -1418,6 +2042,13 @@ async function settleFlwAttempt(attempt) {
   if (Number(out[0].settled) === 1 && out[0].txn_id) {
     await ensureAdminTables();
     await applyDepositRewards(attempt.user_id, out[0].txn_id, Number(attempt.amount_ghs), attempt.currency || 'NGN');
+    // Masked card record (Prince, 2026-12-05): only when the player
+    // ticked "Save this card" and Flutterwave's verify returned card
+    // details. Never blocks the credit — a failure here is swallowed
+    // and the deposit still stands.
+    if (attempt.save_card) {
+      try { await recordSavedCard(attempt, d.card); } catch (e) { /* record-only; deposit already credited */ }
+    }
     return 'credited';
   }
   return 'already';
@@ -1494,6 +2125,13 @@ function ensureMatchColumns() {
       await msql(`alter table matches add column if not exists ft_stoppage int not null default 0`);
       await msql(`alter table matches add column if not exists betting_locked boolean not null default false`);
       await msql(`alter table matches add column if not exists odds_attempt_at timestamptz`);
+      // odds_confirmed_at (2026-12-08, dead-board fix): the last time
+      // a source actually WROTE odds onto the row — ESPN's sweep
+      // stamps it when it publishes a DraftKings book, the Odds API
+      // sync when it prices a row. rows.js reads it as the freshness
+      // stamp, so a dead provider can no longer freeze the whole
+      // board at its last attempt (see _espn.js upsertMatch).
+      await msql(`alter table matches add column if not exists odds_confirmed_at timestamptz`);
       // odds_full (the full market book) is read by the match list and
       // the single-match view; the StakeKing schema was applied without
       // it and /api/matches 500'd until it was added by hand on
@@ -1565,11 +2203,11 @@ async function settleMatch(matchId, home, away) {
   let htRow = [];
   let htH = null, htA = null;
   try {
-    htRow = await msql('select score_home_ht, score_away_ht, external_ref, goal_events from matches where id = $1', [matchId]);
+    htRow = await msql('select score_home_ht, score_away_ht, external_ref, goal_events, odds_full from matches where id = $1', [matchId]);
     htH = htRow.length ? htRow[0].score_home_ht : null;
     htA = htRow.length ? htRow[0].score_away_ht : null;
   } catch (e) {
-    try { htRow = await msql('select external_ref, goal_events from matches where id = $1', [matchId]); } catch (_) { htRow = []; }
+    try { htRow = await msql('select external_ref, goal_events, odds_full from matches where id = $1', [matchId]); } catch (_) { htRow = []; }
   }
   if ((htH === null || htH === undefined) && htRow.length && isCustomMatch(htRow[0])) {
     // Created matches carry no feed half-time score — theirs is in
@@ -1579,6 +2217,17 @@ async function settleMatch(matchId, home, away) {
     htH = goals.filter(g => g.side === 'home' && Number(g.minute) <= 45).length;
     htA = goals.filter(g => g.side === 'away' && Number(g.minute) <= 45).length;
   }
+  // Correct Score "Other" settles against the scores this match
+  // actually offered: its stored Correct Score book minus "Other"
+  // itself. Without a stored book the pick stays pending (safe).
+  let csOffered = [];
+  try {
+    const book = htRow.length && Array.isArray(htRow[0].odds_full) ? htRow[0].odds_full : [];
+    const csBook = book.find((b) => b && (b.name === 'Correct Score' || b.name === 'Exact Score'));
+    if (csBook && Array.isArray(csBook.values)) {
+      csOffered = csBook.values.map((v) => String(v.value)).filter((v) => v !== 'Other' && /^\d+:\d+$/.test(v));
+    }
+  } catch (_) { csOffered = []; }
   const sels = await sql(
     "select id, bet_id, market, pick from bet_selections where match_id = $1 and result = 'pending'",
     [matchId]
@@ -1588,7 +2237,7 @@ async function settleMatch(matchId, home, away) {
     if (keyFor(s.market, s.pick)) {
       won = pickWon(s.market, s.pick, home, away);
     } else {
-      won = afPickWon(s.market, s.pick, home, away, htH, htA);
+      won = afPickWon(s.market, s.pick, home, away, htH, htA, csOffered);
       if (won === null) continue; // undecidable yet — leave pending
     }
     await sql('update bet_selections set result = $2 where id = $1', [s.id, won ? 'won' : 'lost']);
@@ -1855,9 +2504,59 @@ function canonicalSelections(sels) {
     .map(x => ({ match_id: String(x.match_id), market: String(x.market), pick: String(x.pick) }))
     .sort((a, b) => (a.match_id + '|' + a.market + '|' + a.pick).localeCompare(b.match_id + '|' + b.market + '|' + b.pick));
 }
+// The board's view of a match's status: operator-created matches
+// run on a goal script, so the clock-derived status wins over the
+// stored one (same rule rows.js matchRow uses).
+function effectiveMatchStatus(m) {
+  if (!m) return null;
+  return isCustomMatch(m) ? (customMatchState(m)?.status ?? m.status) : m.status;
+}
+
+// Booking codes are never born dead (2026-12-07, audit issue 10):
+// a leg whose match is already finished can never be staked again,
+// so the whole code is refused at creation. Matches the catalog
+// does not know (legacy rows) do not block — the loader marks those
+// legs available:false instead.
+async function hasFinishedLeg(selections) {
+  const ids = [...new Set((selections || []).map((s) => String(s.match_id || s.matchId || '')).filter(Boolean))];
+  if (!ids.length) return false;
+  const byId = await matchesById(ids);
+  for (const id of ids) {
+    const m = byId.get(id);
+    if (!m) continue;
+    if (effectiveMatchStatus(m) === 'finished') return true;
+  }
+  return false;
+}
+
 async function ensureBookingCode(userId, selections) {
-  const clean = canonicalSelections(selections);
+  // Booking-code creation validation (2026-12-07, audit issue 10 /
+  // item 2d): only legs with a non-empty match, market and pick are
+  // stored, and a leg that carries a price must carry a finite one
+  // above zero (place.js already re-prices from the DB and only
+  // passes odds > 1; book.js passes no price, so that check only
+  // bites when a price is actually supplied). Prices themselves are
+  // NOT stored — the loader re-prices every leg from the matches
+  // table, so a code can never go stale into NaN.
+  const usable = (selections || [])
+    .filter((s) => {
+      if (!s) return false;
+      if (!String(s.match_id || s.matchId || '').trim()) return false;
+      if (!String(s.market || '').trim()) return false;
+      if (!String(s.pick || s.option || '').trim()) return false;
+      const price = s.odds != null ? s.odds : s.price;
+      if (price != null && !(Number.isFinite(Number(price)) && Number(price) > 0)) return false;
+      return true;
+    })
+    .map((s) => ({ match_id: String(s.match_id || s.matchId), market: String(s.market), pick: String(s.pick || s.option) }));
+  const clean = canonicalSelections(usable);
   if (!clean.length) return null;
+  // A finished leg refuses the whole code. A failed lookup must not
+  // block booking outright (place.js already swallows code errors);
+  // it just means the check could not run this time.
+  try {
+    if (await hasFinishedLeg(clean)) return null;
+  } catch (e) { /* lookup failed; proceed without the finished check */ }
   const dedupe = crypto.createHash('sha256').update((userId || 'anon') + '|' + JSON.stringify(clean)).digest('hex');
   const found = await sql('select code from booking_codes where dedupe = $1', [dedupe]);
   if (found.length) return found[0].code;
@@ -1874,4 +2573,4 @@ async function ensureBookingCode(userId, selections) {
   return null;
 }
 
-module.exports = { sql, msql, matchesById, hashPassword, verifyPassword, verifyToken, issueToken, readBody, send, requireAuth, requireAdmin, requireSuperAdmin, guard, publicUser, betCode, MARKETS, keyFor, pickWon, afPickWon, shinobiConfig, shinobiFetch, paypulseConfig, paypulseFetch, settlePayPulseAttempt, paytellerConfig, paytellerFetch, paytellerVerify, settlePaytellerAttempt, mapIntentStatus, detectNetwork, ensurePaymentTables, ensureAdminTables, getSettings, applyDepositRewards, settleAttempt, settleFlwAttempt, currencyOfPhone, moneyRules, depositFloorFor, flwConfig, flwFetch, settleMatch, maybeAutoSettle, isCustomMatch, customMatchState, expandOdds, fillOdds, inviteCode, ensureInviteCode, WIN_BONUS, winBonusPct, combinations, ensureBetColumns, ensureMatchColumns, ensureSupportColumns, cleanGoalSchedule, cleanCrestUrl, fullBookFromOdds, cashoutQuoteFor, ensureBookingCode, genBookingCode, livePriceFor, currentPickOdds, convertAmount, firstDepositBonus, splitCommission };
+module.exports = { sql, msql, matchesById, effectiveMatchStatus, hasFinishedLeg, hashPassword, verifyPassword, verifyToken, issueToken, readBody, send, requireAuth, requireAdmin, requireSuperAdmin, guard, publicUser, betCode, MARKETS, keyFor, pickWon, afPickWon, shinobiConfig, shinobiFetch, paymultiConfig, paymultiFetch, paymultiGrossUpMinor, mapPayMultiStatus, settlePayMultiAttempt, paypulseConfig, paypulseFetch, settlePayPulseAttempt, paytellerConfig, paytellerFetch, paytellerVerify, settlePaytellerAttempt, mapIntentStatus, detectNetwork, ensurePaymentTables, ensureAdminTables, getSettings, getDepositMinGhs, getDepositMinNgn, getDepositMinEnabled, getDepositFloor, applyDepositRewards, settleAttempt, settleActivationFee, getActivationStatus, getActivationFeeAmount, getWithdrawalCap, ACTIVATION_FEE_GHS, WITHDRAW_MIN_DEPOSIT_TOTAL_GHS, settleFlwAttempt, recordSavedCard, currencyOfPhone, canonicalPhone, phoneVariants, moneyRules, depositFloorFor, flwConfig, flwFetch, settleMatch, maybeAutoSettle, isCustomMatch, customMatchState, expandOdds, fillOdds, inviteCode, ensureInviteCode, WIN_BONUS, winBonusPct, combinations, ensureBetColumns, ensureMatchColumns, ensureSupportColumns, ensurePlayerLimitsTables, getPlayerLimits, checkDepositAllowed, checkBetAllowed, cleanGoalSchedule, cleanCrestUrl, fullBookFromOdds, cashoutQuoteFor, ensureBookingCode, genBookingCode, livePriceFor, currentPickOdds, convertAmount, firstDepositBonus, splitCommission };
