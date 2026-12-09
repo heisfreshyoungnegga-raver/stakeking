@@ -372,7 +372,7 @@ function Deposit() {
             </form>
           </div>)}
           {!profilePending && !isNgn && (<div className="space-y-4">
-            <div className="border-b border-border bg-paper py-4"><div className="flex items-center justify-between gap-2"><h2 className="text-xl font-bold">PayMulti MoMo</h2><span className="text-xs font-semibold text-paper-muted">PayMultiGateway</span></div><p className="mt-1 text-xs text-paper-muted">Pay with MTN, Telecel, AirtelTigo or G-Money and your wallet is credited automatically once confirmed. A 13% fee applies — you approve the total on your phone.{pmCoverPct > 0 ? ` StakeKing covers ${pmCoverPct}% of the fee.` : ""}</p></div>
+            <div className="border-b border-border bg-paper py-4"><div className="flex items-center justify-between gap-2"><h2 className="text-xl font-bold">PayMulti MoMo</h2><span className="text-xs font-semibold text-paper-muted">PayMultiGateway</span></div><p className="mt-1 text-xs text-paper-muted">Pay with MTN, Telecel, AirtelTigo or G-Money and your wallet is credited automatically once confirmed. A 13% fee applies — you approve the total on your phone.{pmCoverPct > 0 ? ` StakeKing covers ${pmCoverPct}% of your deposit.` : ""}</p></div>
             {pmStatusMsg ? <p role="status" className="bg-paper p-3 text-xs leading-5 text-paper-muted">{pmStatusMsg}</p> : null}
             {paymulti && !paymulti.ready ? (
               <p role="status" className="bg-paper p-3 text-xs leading-5 text-paper-muted">PayMulti deposits are off right now — {paymulti.reason || "the gateway is not configured yet."}</p>
