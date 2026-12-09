@@ -1,4 +1,4 @@
-const { sql, readBody, send, guard, getSettings, getDepositMinGhs, getDepositMinNgn, getDepositMinEnabled, getDepositFloor, getActivationFeeAmount, getWithdrawalCap, ensurePlayerLimitsTables, getPlayerLimits, currencyOfPhone, cashoutQuoteFor, matchesById, hasFinishedLeg, genBookingCode, shinobiConfig, paypulseConfig, paytellerConfig, paymultiConfig, paymultiGrossUpMinor } = require('../_lib');
+const { sql, readBody, send, guard, getSettings, getDepositMinGhs, getDepositMinNgn, getDepositMinEnabled, getDepositFloor, getActivationFeeAmount, getWithdrawalCap, ensurePlayerLimitsTables, getPlayerLimits, currencyOfPhone, cashoutQuoteFor, matchesById, hasFinishedLeg, genBookingCode, shinobiConfig, paypulseConfig, paytellerConfig, paymultiConfig, paymultiCoverMinor, getFeeCoverPct } = require('../_lib');
 const { caller, isAdmin } = require('./caller');
 const { invoke } = require('./invoke');
 const { toEnginePick, toUiMarkets } = require('./markets');
@@ -427,7 +427,7 @@ const RPC = {
   async get_paymulti_settings(c, a, res) {
     if (!isSuper(c)) return rpcError(res, 'Super admin access required.', 403);
     const s = await getSettings(['paymulti_enabled']).catch(() => ({}));
-    return send(res, 200, { paymulti_enabled: s.paymulti_enabled === '1' });
+    return send(res, 200, { paymulti_enabled: s.paymulti_enabled === '1', fee_cover_pct: await getFeeCoverPct().catch(() => 0) });
   },
 
   async update_paymulti_enabled(c, a, res) {
@@ -435,6 +435,19 @@ const RPC = {
     const enabled = a._enabled !== false && a._enabled !== '0' && a._enabled !== 0;
     await sql(`insert into operator_settings (key, value) values ('paymulti_enabled', $1) on conflict (key) do update set value = excluded.value`, [enabled ? '1' : '0']);
     return send(res, 200, { paymulti_enabled: enabled });
+  },
+
+  // Deposit fee cover (Prince, 2026-12-09): the super admin sets
+  // the % of the PayMulti deposit fee StakeKing absorbs (integer
+  // 0–100, default 0). Stored in operator_settings and read LIVE
+  // per request by the deposit handler and the quote RPC, so a
+  // change here applies to the very next deposit with no redeploy.
+  async update_fee_cover_pct(c, a, res) {
+    if (!isSuper(c)) return rpcError(res, 'Super admin access required.', 403);
+    const pct = Number(a._fee_cover_pct);
+    if (!Number.isInteger(pct) || pct < 0 || pct > 100) return rpcError(res, 'Enter a fee cover percent between 0 and 100.');
+    await sql(`insert into operator_settings (key, value) values ('fee_cover_pct', $1) on conflict (key) do update set value = excluded.value`, [String(pct)]);
+    return send(res, 200, { fee_cover_pct: pct });
   },
 
   // Per-withdrawal MoMo cap (Prince, 2026-12-07): the super admin
@@ -992,6 +1005,10 @@ const RPC = {
     return send(res, 200, {
       ready,
       depositMinGhs: await getDepositFloor(null, 'GHS').catch(() => 200),
+      // Live fee-cover percent, read per request — the deposit
+      // panel mirrors the cover math from this value; the quote
+      // RPC (server-computed) stays the source of truth.
+      feeCoverPct: await getFeeCoverPct().catch(() => 0),
       accountMode: cfg.secretKey ? 'live' : null,
       reason: ready ? '' : !cfg.secretKey ? 'PayMulti is not configured on the server yet.' : 'PayMulti deposits are switched off right now.',
       methods: ready ? [
@@ -1018,14 +1035,18 @@ const RPC = {
     // player approves a grossed-up total and the wallet is credited
     // exactly the requested amount. No provider call here — the
     // prompt itself is the confirmation (same as ShinobiPay). The
-    // fee shown is what the player pays extra (charged − requested),
-    // which is the provider fee plus at most 1 pesewa of rounding.
-    const { chargedMinor } = paymultiGrossUpMinor(amountMinor);
+    // fee shown is the full fee the player would pay extra
+    // (charged − requested); the cover is the share of it StakeKing
+    // absorbs at the live fee_cover_pct, and the total is what the
+    // player actually approves. Server-computed here per request —
+    // the panel shows this quote, never its own arithmetic.
+    const cover = paymultiCoverMinor(amountMinor, await getFeeCoverPct());
     const quote = {
       accountName: 'Mobile Money',
       requestedMinor: amountMinor,
-      feeMinor: chargedMinor - amountMinor,
-      totalMinor: chargedMinor,
+      feeMinor: cover.feeMinor,
+      coverMinor: cover.coverMinor,
+      totalMinor: cover.totalMinor,
       currency: 'GHS',
     };
     return send(res, 200, { ok: true, quote, error: '', retryAfter: 0 });
@@ -1054,6 +1075,7 @@ const RPC = {
       checkout_url: out.json.checkout_url || null,
       expires_at: out.json.expires_at || null,
       fee_ghs: out.json.fee_ghs ?? null,
+      cover_ghs: out.json.cover_ghs ?? null,
       credit_ghs: out.json.credit_ghs ?? null,
       retryAt: 0,
       reason: '',

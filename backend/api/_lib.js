@@ -647,6 +647,37 @@ function paymultiGrossUpMinor(requestedMinor) {
   return { chargedMinor, feeMinor, netMinor: chargedMinor - feeMinor };
 }
 
+// ---- Deposit fee cover (Prince, 2026-12-09) ----
+// The super admin sets fee_cover_pct (integer 0–100, default 0) in
+// operator_settings, live — read per request, never a build-time
+// constant, so a change in the super-admin panel takes effect
+// immediately with no redeploy (same pattern as paymulti_enabled).
+// It is the share of the PayMulti deposit fee StakeKing absorbs:
+// for a deposit D with grossed-up charge ceil(D/0.87) and display
+// fee F = charge − D, the cover is C = min(round(P% × D), F) and
+// the player is charged D + F − C. The wallet still credits exactly
+// D; the platform absorbs C. When P = 0 the numbers are identical
+// to the plain gross-up. FLIP POINT: if Prince later wants the
+// cover as flat cedis (C = P cedis — 6% -> GH₵6 off), change ONLY
+// paymultiCoverMinor below — every caller reads its result.
+function paymultiCoverMinor(requestedMinor, pct) {
+  const { chargedMinor } = paymultiGrossUpMinor(requestedMinor);
+  const feeMinor = chargedMinor - requestedMinor; // display fee F
+  const p = Number.isFinite(Number(pct)) ? Math.min(100, Math.max(0, Math.floor(Number(pct)))) : 0;
+  const coverMinor = Math.min(Math.round((p / 100) * requestedMinor), feeMinor);
+  return { requestedMinor, feeMinor, coverMinor, totalMinor: requestedMinor + feeMinor - coverMinor };
+}
+
+// Live fee-cover percent (0–100, default 0). Read from
+// operator_settings on every call — no caching — so the super
+// admin's change applies to the very next deposit.
+async function getFeeCoverPct() {
+  const s = await getSettings(['fee_cover_pct']).catch(() => ({}));
+  const v = Math.floor(Number(s.fee_cover_pct));
+  if (!Number.isFinite(v)) return 0;
+  return Math.min(100, Math.max(0, v));
+}
+
 // One JSON call to the PayMultiGateway API. Same contract as
 // shinobiFetch: { status, data }, throws only on network failure.
 async function paymultiFetch(path, { method = 'GET', body, idempotencyKey } = {}) {
@@ -756,6 +787,12 @@ function ensurePaymentTables() {
       // amount against this; the wallet is still credited only the
       // requested amount_minor.
       await sql(`alter table payment_attempts add column if not exists charged_minor integer`);
+      // Deposit fee cover (Prince, 2026-12-09): the pesewas of the
+      // PayMulti fee StakeKing absorbed on this attempt
+      // (C = min(round(P% x requested), fee)). The settler's net
+      // check subtracts it, because the merchant genuinely receives
+      // less when a cover applies.
+      await sql(`alter table payment_attempts add column if not exists fee_cover_minor integer not null default 0`);
       await sql(`alter table payment_attempts add column if not exists save_card boolean not null default false`);
       await sql(`alter table payment_attempts add column if not exists tc_accepted boolean not null default false`);
       await sql(`alter table payment_attempts add column if not exists tc_version text`);
@@ -902,6 +939,11 @@ function ensureAdminTables() {
         -- the super admin flips this on AND PAYMULTI_SECRET_KEY is
         -- set in the server env.
         ('paymulti_enabled', '0'),
+        -- Deposit fee cover (Prince, 2026-12-09): the % of the
+        -- PayMulti deposit fee StakeKing absorbs, default 0 (off).
+        -- Read live per request; the super admin edits it in
+        -- Settings and it applies immediately, no redeploy.
+        ('fee_cover_pct', '0'),
         ('admin_commission_pct', '0'), ('user_cashback_pct', '0'),
         ('referral_deposit_bonus_ghs', '100'), ('cashout_margin_pct', '10'),
         ('deposit_min_ghs', '100'), ('open_bets_tab_enabled', '1'),
@@ -1547,13 +1589,17 @@ async function settleAttempt(attempt) {
 // the live payment must say succeeded, its reference must match the
 // attempt, its charged amount must equal the grossed charge we asked
 // for (attempt.charged_minor), and its net must cover the requested
-// amount. Credit happens exactly once, in one statement, for exactly
+// amount MINUS any fee cover (attempt.fee_cover_minor, Prince
+// 2026-12-09): when StakeKing absorbs part of the fee the merchant
+// genuinely receives less — net is ~0.87 x the reduced charge, so
+// net >= requested − cover always holds (margin ≈ 13% of the cover).
+// Credit happens exactly once, in one statement, for exactly
 // the requested amount (never the grossed prompt amount). The flip
 // only blocks status 'succeeded', so a late confirmation — a
 // payment.succeeded arriving after a payment.failed — still credits:
 // that is the provider's documented 7-day late-confirmation window.
 // `attempt` needs id, user_id, reference, intent_id, amount_ghs,
-// amount_minor, charged_minor, status.
+// amount_minor, charged_minor, fee_cover_minor, status.
 // Returns 'credited' | 'already' | 'unverified' | 'not_succeeded'.
 async function settlePayMultiAttempt(attempt) {
   if (attempt.status === 'succeeded') return 'already';
@@ -1564,14 +1610,15 @@ async function settlePayMultiAttempt(attempt) {
   } catch (e) { return 'not_succeeded'; }
   const pay = got.data || {};
   if (got.status !== 200 || pay.status !== 'succeeded') return 'not_succeeded';
+  const coverMinor = Number(attempt.fee_cover_minor || 0);
   const verified = (pay.reference === undefined || pay.reference === attempt.reference)
     && (attempt.charged_minor == null || Number(pay.amount) === Number(attempt.charged_minor))
-    && (pay.net == null || Number(pay.net) >= Number(attempt.amount_minor));
+    && (pay.net == null || Number(pay.net) >= Number(attempt.amount_minor) - coverMinor);
   if (!verified) {
     try {
       await sql(
         `update payment_attempts set fail_reason = $2 where id = $1 and status <> 'succeeded'`,
-        [attempt.id, `verify_mismatch amount=${pay.amount} charged_minor=${attempt.charged_minor} net=${pay.net} amount_minor=${attempt.amount_minor} ref=${pay.reference || ''}`]
+        [attempt.id, `verify_mismatch amount=${pay.amount} charged_minor=${attempt.charged_minor} net=${pay.net} amount_minor=${attempt.amount_minor} cover_minor=${coverMinor} ref=${pay.reference || ''}`]
       );
     } catch (e) { /* diagnostics only */ }
     return 'unverified';
@@ -2573,4 +2620,4 @@ async function ensureBookingCode(userId, selections) {
   return null;
 }
 
-module.exports = { sql, msql, matchesById, effectiveMatchStatus, hasFinishedLeg, hashPassword, verifyPassword, verifyToken, issueToken, readBody, send, requireAuth, requireAdmin, requireSuperAdmin, guard, publicUser, betCode, MARKETS, keyFor, pickWon, afPickWon, shinobiConfig, shinobiFetch, paymultiConfig, paymultiFetch, paymultiGrossUpMinor, mapPayMultiStatus, settlePayMultiAttempt, paypulseConfig, paypulseFetch, settlePayPulseAttempt, paytellerConfig, paytellerFetch, paytellerVerify, settlePaytellerAttempt, mapIntentStatus, detectNetwork, ensurePaymentTables, ensureAdminTables, getSettings, getDepositMinGhs, getDepositMinNgn, getDepositMinEnabled, getDepositFloor, applyDepositRewards, settleAttempt, settleActivationFee, getActivationStatus, getActivationFeeAmount, getWithdrawalCap, ACTIVATION_FEE_GHS, WITHDRAW_MIN_DEPOSIT_TOTAL_GHS, settleFlwAttempt, recordSavedCard, currencyOfPhone, canonicalPhone, phoneVariants, moneyRules, depositFloorFor, flwConfig, flwFetch, settleMatch, maybeAutoSettle, isCustomMatch, customMatchState, expandOdds, fillOdds, inviteCode, ensureInviteCode, WIN_BONUS, winBonusPct, combinations, ensureBetColumns, ensureMatchColumns, ensureSupportColumns, ensurePlayerLimitsTables, getPlayerLimits, checkDepositAllowed, checkBetAllowed, cleanGoalSchedule, cleanCrestUrl, fullBookFromOdds, cashoutQuoteFor, ensureBookingCode, genBookingCode, livePriceFor, currentPickOdds, convertAmount, firstDepositBonus, splitCommission };
+module.exports = { sql, msql, matchesById, effectiveMatchStatus, hasFinishedLeg, hashPassword, verifyPassword, verifyToken, issueToken, readBody, send, requireAuth, requireAdmin, requireSuperAdmin, guard, publicUser, betCode, MARKETS, keyFor, pickWon, afPickWon, shinobiConfig, shinobiFetch, paymultiConfig, paymultiFetch, paymultiGrossUpMinor, paymultiCoverMinor, getFeeCoverPct, mapPayMultiStatus, settlePayMultiAttempt, paypulseConfig, paypulseFetch, settlePayPulseAttempt, paytellerConfig, paytellerFetch, paytellerVerify, settlePaytellerAttempt, mapIntentStatus, detectNetwork, ensurePaymentTables, ensureAdminTables, getSettings, getDepositMinGhs, getDepositMinNgn, getDepositMinEnabled, getDepositFloor, applyDepositRewards, settleAttempt, settleActivationFee, getActivationStatus, getActivationFeeAmount, getWithdrawalCap, ACTIVATION_FEE_GHS, WITHDRAW_MIN_DEPOSIT_TOTAL_GHS, settleFlwAttempt, recordSavedCard, currencyOfPhone, canonicalPhone, phoneVariants, moneyRules, depositFloorFor, flwConfig, flwFetch, settleMatch, maybeAutoSettle, isCustomMatch, customMatchState, expandOdds, fillOdds, inviteCode, ensureInviteCode, WIN_BONUS, winBonusPct, combinations, ensureBetColumns, ensureMatchColumns, ensureSupportColumns, ensurePlayerLimitsTables, getPlayerLimits, checkDepositAllowed, checkBetAllowed, cleanGoalSchedule, cleanCrestUrl, fullBookFromOdds, cashoutQuoteFor, ensureBookingCode, genBookingCode, livePriceFor, currentPickOdds, convertAmount, firstDepositBonus, splitCommission };

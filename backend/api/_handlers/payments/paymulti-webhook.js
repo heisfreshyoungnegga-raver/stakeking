@@ -75,7 +75,7 @@ module.exports = async (req, res) => {
     if (!seen.length) return send(res, 200, { ok: true, duplicate: true });
 
     const rows = await sql(
-      `select id, user_id, reference, intent_id, amount_ghs, amount_minor, charged_minor, network, status, last_sequence, purpose
+      `select id, user_id, reference, intent_id, amount_ghs, amount_minor, charged_minor, fee_cover_minor, network, status, last_sequence, purpose
        from payment_attempts where reference = $1 or intent_id = $2`,
       [String(pay.reference || ''), String(pay.id || '')]
     );

@@ -29,8 +29,32 @@ insert into operator_settings (key, value) values
   ('manual_deposit_network', 'MTN MoMo'),
   ('manual_deposit_number', '0530868738'),
   ('manual_deposit_name', 'SULEMANA ALHASSAN'),
-  ('withdraw_deposits_required', '0'),
-  ('withdraw_min_deposit_total_ghs', '600')
+  ('withdraw_min_deposit_total_ghs', '600'),
+  -- Nigerian manual-deposit bank details (Prince, 2026-12-07): the
+  -- receiving account for NGN bank-transfer deposits. Editable
+  -- anytime from the super-admin Settings tab.
+  ('ngn_manual_bank_name', 'VTNetworks'),
+  ('ngn_manual_account_name', 'otabil Reginald VTMONEY'),
+  ('ngn_manual_account_number', '1112690930'),
+  -- Activation-fee switch (Prince, 2026-12-07): '1' = fee ON
+  -- (default), '0' = fee OFF. Super admin toggles it in Settings.
+  ('activation_fee_enabled', '1'),
+  -- Activation-fee amount (Prince, 2026-12-07): the one-time fee,
+  -- default GH₵500. Read live by the fee-intent handler and
+  -- getActivationStatus; the fee switch OFF still means no fee.
+  ('activation_fee_amount', '500'),
+  -- Per-withdrawal MoMo cap (Prince, 2026-12-07): default GH₵50,000
+  -- per withdrawal; withdrawal_cap_enabled '0' means no cap.
+  ('withdrawal_cap_ghs', '50000'),
+  ('withdrawal_cap_enabled', '1'),
+  -- Deposit minimums (Prince, 2026-12-07): NGN floor default
+  -- ₦25,000; deposit_min_enabled '0' means no minimum at all.
+  ('deposit_min_ngn', '25000'),
+  ('deposit_min_enabled', '1'),
+  -- Deposit fee cover (Prince, 2026-12-09): the % of the PayMulti
+  -- deposit fee StakeKing absorbs, default 0 (off). Read live per
+  -- request; super admin edits it in Settings.
+  ('fee_cover_pct', '0')
 on conflict (key) do nothing;
 
 create table if not exists matches (
@@ -116,9 +140,39 @@ create table if not exists payment_attempts (
   fail_reason text,
   last_sequence integer not null default 0,
   created_at timestamptz not null default now(),
-  settled_at timestamptz
+  settled_at timestamptz,
+  -- Purpose discriminator (Prince, 2026-12-06): 'deposit' credits the
+  -- wallet; 'fee' is the GH₵500 activation fee — it settles into
+  -- activation_fees only and must never touch the wallet ledger.
+  purpose text not null default 'deposit',
+  -- Activation-fee linkage (Prince, 2026-12-07): the pending
+  -- withdrawal this fee attempt unlocks; settlement auto-approves
+  -- exactly that withdrawal.
+  withdrawal_id uuid references wallet_transactions (id),
+  -- Deposit fee cover (Prince, 2026-12-09): the pesewas of the
+  -- PayMulti fee StakeKing absorbed on this attempt. The settler's
+  -- net check subtracts it.
+  fee_cover_minor integer not null default 0
 );
 create index if not exists attempts_user_idx on payment_attempts (user_id, created_at desc);
+
+-- Activation fees (Prince, 2026-12-06): GH₵500, payable once a player's
+-- completed deposits total GH₵600. One paid fee per user (partial
+-- unique index). A fee payment is NOT a deposit: no wallet credit, no
+-- wallet_transactions row, no referral commission — so it never
+-- inflates the deposit total that unlocks withdrawals.
+create table if not exists activation_fees (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references users (id),
+  attempt_id uuid references payment_attempts (id),
+  reference text not null unique,
+  amount_ghs numeric(12, 2) not null default 500,
+  status text not null default 'paid' check (status in ('paid', 'refunded')),
+  paid_at timestamptz,
+  created_at timestamptz not null default now()
+);
+create unique index if not exists activation_fees_one_paid_per_user
+  on activation_fees (user_id) where status = 'paid';
 
 -- Webhook idempotency: one row per delivered event id.
 create table if not exists webhook_events (
@@ -136,26 +190,41 @@ create table if not exists support_messages (
 );
 
 -- Completed deposits are the ones that count toward the withdrawal rule.
+-- The count is still used by the admin Users list; the SUM is what
+-- unlocks withdrawals (Prince, 2026-12-06: GH₵600 cumulative deposits
+-- — six small deposits no longer unlock, one GH₵600 deposit does).
 create or replace function completed_deposit_count(p_user uuid)
 returns int language sql stable as $$
   select count(*)::int from wallet_transactions
   where user_id = p_user and kind = 'deposit' and status = 'completed'
 $$;
 
--- Total of completed deposits (principal only, bonus never counts —
--- bonus credits are adjustments, not deposit rows).
 create or replace function completed_deposit_total(p_user uuid)
 returns numeric language sql stable as $$
   select coalesce(sum(amount_ghs), 0) from wallet_transactions
   where user_id = p_user and kind = 'deposit' and status = 'completed'
 $$;
 
+-- Total staked (Prince, 2026-12-07): placed bet stakes on non-voided
+-- bets. The 1x turnover rule compares this against completed deposits.
+create or replace function total_staked(p_user uuid)
+returns numeric language sql stable as $$
+  select coalesce(sum(stake_ghs), 0) from bets
+  where user_id = p_user and status <> 'void'
+$$;
+
 -- Withdrawal guard: a withdrawal row cannot be created until the
--- player's completed deposits total the required amount (operator
--- setting 'withdraw_min_deposit_total_ghs', default GHS 600 — Prince,
--- 2026-11-09; this replaced the earlier count-of-deposits rule). This
+-- user's completed deposits TOTAL the required amount (operator
+-- setting withdraw_min_deposit_total_ghs, default 600) AND their
+-- placed bet stakes total at least the deposits (1x turnover,
+-- Prince, 2026-12-07 — nobody can just deposit and withdraw). The
+-- GH₵500 activation fee is NOT a precondition any more (Prince,
+-- 2026-12-07): it is due only once a withdrawal is pending, paid
+-- against that withdrawal, and paying it auto-approves it. This
 -- enforces Prince's rule in the database itself, so no API bug or
--- admin shortcut can bypass it silently.
+-- admin shortcut can bypass it silently. Activation-fee payments
+-- never land in wallet_transactions, so they can never inflate
+-- either total.
 create or replace function enforce_withdrawal_rule()
 returns trigger language plpgsql as $$
 declare
@@ -177,6 +246,12 @@ begin
       raise exception 'withdrawal locked: % of % required deposit total completed',
         completed_deposit_total(new.user_id), required;
     end if;
+    -- Staking rule (Prince, 2026-12-07): deposits must be staked
+    -- before they can be withdrawn — 1x turnover on placed bets.
+    if total_staked(new.user_id) < completed_deposit_total(new.user_id) then
+      raise exception 'staking not met: % of % staked',
+        total_staked(new.user_id), completed_deposit_total(new.user_id);
+    end if;
   end if;
   return new;
 end $$;
@@ -193,6 +268,11 @@ create trigger wallet_withdrawal_guard
 alter table users add column if not exists invite_code text;
 create unique index if not exists users_invite_code_idx on users (invite_code) where invite_code is not null;
 alter table users add column if not exists invited_by uuid references users (id);
+-- Admin support credentials (Prince, 2026-12-06): every admin sets
+-- their own WhatsApp + Telegram; a referred player sees their
+-- referring admin as customer care. Empty = not set.
+alter table users add column if not exists support_whatsapp text;
+alter table users add column if not exists support_telegram text;
 -- users.status also allows 'pending' (invited admins awaiting verification).
 
 create table if not exists invites (
@@ -227,6 +307,20 @@ insert into operator_settings (key, value) values
   ('admin_commission_pct', '0'),
   ('user_cashback_pct', '0')
 on conflict (key) do nothing;
+
+-- Responsible-gambling limits (Prince, 2026-12-07): per-user
+-- deposit caps (daily + monthly, in the account's own currency)
+-- and self-exclusion from deposits and bets, enforced server-side
+-- in the deposit handlers and bet placement.
+create table if not exists player_limits (
+  user_id uuid primary key references users (id) on delete cascade,
+  daily_deposit_cap numeric(12,2),
+  monthly_deposit_cap numeric(12,2),
+  currency text not null default 'GHS',
+  self_excluded_until timestamptz,
+  self_excluded_indefinite boolean not null default false,
+  updated_at timestamptz not null default now()
+);
 
 -- What the admin payout queue screen reads.
 create or replace view admin_pending_queue as

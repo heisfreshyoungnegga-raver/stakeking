@@ -36,10 +36,10 @@ async function adapterRpc<T>(name: string, args: Record<string, unknown>): Promi
 
 export const getPayMultiReadiness = createServerFn({ method: "POST" }).middleware([requireSupabaseAuth]).handler(async () => {
   try {
-    const result = await adapterRpc<{ ready: boolean; accountMode: "live" | "test" | null; reason: string; methods: GhanaMethod[]; depositMinGhs?: number }>("paymulti_readiness", {});
-    return { ready: result.ready, liveEnabled: result.ready && result.accountMode === "live", accountMode: result.accountMode, reason: result.reason, retryAt: 0, methods: [...result.methods], methodSource: "documented_ghs" as const, depositMinGhs: result.depositMinGhs ?? 100 };
+    const result = await adapterRpc<{ ready: boolean; accountMode: "live" | "test" | null; reason: string; methods: GhanaMethod[]; depositMinGhs?: number; feeCoverPct?: number }>("paymulti_readiness", {});
+    return { ready: result.ready, liveEnabled: result.ready && result.accountMode === "live", accountMode: result.accountMode, reason: result.reason, retryAt: 0, methods: [...result.methods], methodSource: "documented_ghs" as const, depositMinGhs: result.depositMinGhs ?? 100, feeCoverPct: result.feeCoverPct ?? 0 };
   } catch (error) {
-    return { ready: false, liveEnabled: false as const, accountMode: null, reason: error instanceof Error ? error.message : "PayMulti account check failed.", retryAt: 0, methods: [], methodSource: "unavailable" as const, depositMinGhs: 100 };
+    return { ready: false, liveEnabled: false as const, accountMode: null, reason: error instanceof Error ? error.message : "PayMulti account check failed.", retryAt: 0, methods: [], methodSource: "unavailable" as const, depositMinGhs: 100, feeCoverPct: 0 };
   }
 });
 

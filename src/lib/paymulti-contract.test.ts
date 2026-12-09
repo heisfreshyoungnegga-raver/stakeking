@@ -1,6 +1,31 @@
 import { z } from "zod";
 
-import { paymultiGrossUpMinor } from "./paymulti-contract";
+import { paymultiGrossUpMinor, paymultiCoverMinor } from "./paymulti-contract";
+
+describe("paymultiCoverMinor", () => {
+  it("cover 0% is identical to the plain gross-up", () => {
+    expect(paymultiCoverMinor(20000, 0)).toEqual({ requestedMinor: 20000, feeMinor: 2989, coverMinor: 0, totalMinor: 22989 });
+  });
+  it("cover 6% on GH₵200 covers GH₵12 (fee 29.89, total 217.89)", () => {
+    expect(paymultiCoverMinor(20000, 6)).toEqual({ requestedMinor: 20000, feeMinor: 2989, coverMinor: 1200, totalMinor: 21789 });
+  });
+  it("cover 10% on GH₵100 covers GH₵10 (fee 14.95, total 104.95)", () => {
+    expect(paymultiCoverMinor(10000, 10)).toEqual({ requestedMinor: 10000, feeMinor: 1495, coverMinor: 1000, totalMinor: 10495 });
+  });
+  it("cover 100% covers the whole fee, total equals the deposit", () => {
+    expect(paymultiCoverMinor(20000, 100)).toEqual({ requestedMinor: 20000, feeMinor: 2989, coverMinor: 2989, totalMinor: 20000 });
+  });
+  it("cover never exceeds the fee", () => {
+    for (let requested = 100; requested <= 500000; requested += 137) {
+      for (const pct of [1, 6, 50, 100, 150]) {
+        const r = paymultiCoverMinor(requested, pct);
+        expect(r.coverMinor).toBeLessThanOrEqual(r.feeMinor);
+        expect(r.totalMinor).toBe(requested + r.feeMinor - r.coverMinor);
+        expect(r.totalMinor).toBeGreaterThanOrEqual(requested);
+      }
+    }
+  });
+});
 
 describe("paymultiGrossUpMinor", () => {
   it("charges GH₵114.95 for a GH₵100 credit (fee GH₵14.94, net GH₵100.01)", () => {

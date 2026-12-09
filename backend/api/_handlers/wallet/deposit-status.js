@@ -23,7 +23,7 @@ module.exports = guard(async (req, res) => {
   if (!reference) return send(res, 400, { error: 'reference_required' });
   await ensurePaymentTables();
   const rows = await sql(
-    `select id, user_id, reference, intent_id, amount_ghs, amount_minor, charged_minor, network, status, provider, purpose from payment_attempts where reference = $1 and user_id = $2`,
+    `select id, user_id, reference, intent_id, amount_ghs, amount_minor, charged_minor, fee_cover_minor, network, status, provider, purpose from payment_attempts where reference = $1 and user_id = $2`,
     [reference, auth.uid]
   );
   if (!rows.length) return send(res, 404, { error: 'attempt_not_found' });

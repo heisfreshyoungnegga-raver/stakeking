@@ -75,4 +75,23 @@ export function publicPaymentAction(intent: z.infer<typeof paymultiIntentSchema>
   };
 }
 
-export type PayMultiQuote = { accountName: string; requestedMinor: number; feeMinor: number; totalMinor: number; currency: "GHS" };
+// Fee cover (Prince, 2026-12-09): the super admin sets
+// fee_cover_pct (0–100, default 0) — the share of the deposit fee
+// StakeKing absorbs. For a deposit D with grossed-up charge
+// ceil(D/0.87) and display fee F = charge − D, the cover is
+// C = min(round(P% × D), F) and the player is charged D + F − C.
+// The wallet still credits exactly D. Mirror of the engine's
+// paymultiCoverMinor — keep both in sync. FLIP POINT: if Prince
+// later wants the cover as flat cedis (C = P cedis), change ONLY
+// this function (and the engine twin) — every caller reads its
+// result. The server-computed quote stays the source of truth;
+// this mirror is only for the pre-quote preview line.
+export function paymultiCoverMinor(requestedMinor: number, pct: number): { requestedMinor: number; feeMinor: number; coverMinor: number; totalMinor: number } {
+  const { chargedMinor } = paymultiGrossUpMinor(requestedMinor);
+  const feeMinor = chargedMinor - requestedMinor;
+  const p = Number.isFinite(pct) ? Math.min(100, Math.max(0, Math.floor(pct))) : 0;
+  const coverMinor = Math.min(Math.round((p / 100) * requestedMinor), feeMinor);
+  return { requestedMinor, feeMinor, coverMinor, totalMinor: requestedMinor + feeMinor - coverMinor };
+}
+
+export type PayMultiQuote = { accountName: string; requestedMinor: number; feeMinor: number; coverMinor: number; totalMinor: number; currency: "GHS" };
